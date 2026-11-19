@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+# vector store / cache artifacts (stage 5–6)
+faiss_cache/
+*.faiss
+# local data — the real HR pdf is added manually, keep big binaries out
+data/*.pdf
+.langgraph_api/
+storage/
+.pytest_cache/

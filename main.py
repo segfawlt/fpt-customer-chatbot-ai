@@ -1,0 +1,310 @@
+"""Entry point for all three machines.
+
+Modes:
+  python main.py               interactive chat with the FULL multi-agent
+                               system (Primary <-> Ticket agent, live inspector)
+  python main.py --basic       interactive chat with the A01 keyword chatbot
+  python main.py --demo        A01 scripted demo: routing paths + memory proof
+  python main.py --research    A02 ReAct demo: multi-expert loop + seatbelt proof
+  python main.py --multi       A03 scripted demo: the two-loop machine end to end
+  python main.py --ping        provider connectivity check (base scaffold)
+
+Every interactive mode needs OPENAI_API_KEY, or FAKE_LLM=1 for keyless
+scripted behavior.
+"""
+
+import sys
+
+from langchain_core.messages import HumanMessage
+
+from config import FAKE_LLM, has_api_key
+from graph import build_graph
+
+THREAD_ID = "dom-123"  # the filing label: which locker this terminal uses
+
+
+def run_turn(app, text: str, config: dict, with_context: bool = False,
+             user_name: str = "Dom") -> None:
+    """One turn: stream the graph, printing every node the map routes through."""
+    payload = {"messages": [HumanMessage(content=text)]}
+    if with_context:
+        # Context fields ride only the FIRST turn of a thread; from then on
+        # the checkpointer restores them from memory - persistence proof.
+        payload["user_name"] = user_name
+        payload["session_id"] = config["configurable"]["thread_id"]
+    print(f"you:  {text}")
+    for chunk in app.stream(payload, config, stream_mode="updates"):
+        for node_name in chunk:
+            print(f"  node -> {node_name}")
+    state = app.get_state(config).values
+    print(f"bot:  {state['messages'][-1].content}\n")
+
+
+def demo() -> None:
+    app = build_graph()
+    config = {"configurable": {"thread_id": THREAD_ID}}
+    print(f"- demo: one locker (thread_id={THREAD_ID!r}), three routing paths -")
+    run_turn(app, "What are the working hours?", config, with_context=True)  # general
+    run_turn(app, "I need help with billing", config)                        # help
+    run_turn(app, "ok goodbye", config)                                      # goodbye
+    n = len(app.get_state(config).values["messages"])
+    print(f"locker {THREAD_ID!r} now holds {n} messages (the clerk kept them all)")
+
+    other = {"configurable": {"thread_id": "someone-else"}}
+    app.invoke(
+        {"messages": [HumanMessage(content="hi, new here")],
+         "user_name": "Sam", "session_id": "someone-else"},
+        other,
+    )
+    m = len(app.get_state(other).values["messages"])
+    print(f"locker 'someone-else' holds {m} messages - separate boards per label")
+
+
+def show_chain(values: dict) -> None:
+    """Print the whole Think -> Act -> Observe chain, one line per message."""
+    print("reasoning chain:")
+    for m in values["messages"]:
+        kind = type(m).__name__
+        calls = getattr(m, "tool_calls", None)
+        tag = f"  ACT: calls {', '.join(tc['name'] for tc in calls)}" if calls else ""
+        print(f"  {kind}{tag}: {str(m.content)[:70]!r}")
+
+
+def research_demo() -> None:
+    """A02 Task 4: full ReAct loop + seatbelt proof.
+
+    Query 1: healthy loop (budget 5) - consult experts, synthesize.
+    Query 2: same behavior but budget 1 - the seatbelt force-ends the loop
+             after the first THINK+ACT, proving defense layer 3 (D8).
+    """
+    from research_graph import build_research_graph
+
+    app = build_research_graph()
+    question = "Compare NVIDIA vs AMD for AI workloads - technical and market position"
+
+    print("- research demo 1: healthy loop (budget 5) -")
+    config = {"configurable": {"thread_id": "research-healthy"}}
+    payload = {"messages": [HumanMessage(content=question)],
+               "max_iterations": 5, "current_iteration": 0}
+    for chunk in app.stream(payload, config, stream_mode="updates"):
+        for node_name, update in chunk.items():
+            note = ""
+            if node_name == "coordinator":
+                note = f"  (iteration {update['current_iteration']}/{update['max_iterations']})"
+            print(f"  node -> {node_name}{note}")
+    values = app.get_state(config).values
+    print(f"final answer: {values['messages'][-1].content[:150]}")
+    show_chain(values)
+
+    print("\n- research demo 2: seatbelt (budget 1) -")
+    config2 = {"configurable": {"thread_id": "research-capped"}}
+    payload2 = {"messages": [HumanMessage(content=question)],
+                "max_iterations": 1, "current_iteration": 0}
+    for chunk in app.stream(payload2, config2, stream_mode="updates"):
+        for node_name in chunk:
+            print(f"  node -> {node_name}")
+    values2 = app.get_state(config2).values
+    print("loop ended WITHOUT consulting: seatbelt cut it after 1 coordinator turn")
+    show_chain(values2)
+
+
+def multi_demo() -> None:
+    """A03 Task 5: the full two-loop machine (Primary -> Ticket -> back).
+
+    Turn 1: customer reports the issue; the Ticket Agent asks for the
+            required info it doesn't have (correct behavior - no
+            hallucinated customer details).
+    Turn 2: customer provides the details; the agent creates the ticket
+            (email auto-INJECTED from context, never typed by the model),
+            then escalates; the Primary summarizes.
+    """
+    from agentic_graph import build_agentic_graph
+    from ticket_tools import TICKETS
+
+    app = build_agentic_graph()
+    config = {"configurable": {"thread_id": "multi-demo"}}
+    context = {
+        "conversation_id": "multi-demo",
+        "user_id": "u-42",          # context pool - injected into tool calls
+        "email": "dom@fpt.com",     # by tool_node_with_fallback (Task 1 helper)
+    }
+
+    def stream_turn(label: str, text: str) -> None:
+        print(f"- {label} -")
+        payload = dict(context)
+        payload["messages"] = [HumanMessage(content=text)]
+        for chunk in app.stream(payload, config, stream_mode="updates"):
+            for node_name, update in chunk.items():
+                stack = update.get("dialog_state")
+                note = f"  [stack -> {stack}]" if stack else ""
+                print(f"  node -> {node_name}{note}")
+
+    stream_turn("turn 1: initial request", "My laptop won't boot, I need help")
+    print(f"  bot:  {app.get_state(config).values['messages'][-1].content[:120]}\n")
+    stream_turn("turn 2: customer provides details", "I'm Dom, phone 0901, and my email is on file")
+
+    values = app.get_state(config).values
+    print(f"final stack: {values['dialog_state']}")
+    print(f"final answer: {values['messages'][-1].content[:180]}")
+    last_ticket = list(TICKETS.values())[-1] if TICKETS else None
+    if last_ticket:
+        print(f"stored ticket: customer={last_ticket['customer_name']!r}, "
+              f"phone={last_ticket['customer_phone']!r}, email={last_ticket['email']!r} "
+              f"<- email came from CONTEXT injection, not the model")
+    show_chain(values)
+
+
+# ----------------------------------------------------------------------
+# Interactive REPL for the FULL multi-agent machine (A03 Task 5)
+#
+# The REPL does not orchestrate the baton-passing - the graph does. One
+# stream() call per typed line runs Primary -> transfer -> specialist ->
+# tools -> hand-back -> answer; every chunk is one node finishing.
+# ----------------------------------------------------------------------
+
+LIVE_THREAD = "chat-live"   # the locker this terminal uses
+
+# Context rides the FIRST turn only; from then on the clerk restores it from
+# the locker (the same persistence proof as A01's run_turn).
+LIVE_CONTEXT = {
+    "conversation_id": LIVE_THREAD,
+    "user_id": "u-42",
+    "email": "dom@fpt.com",
+}
+
+
+def fmt_args(args: dict) -> str:
+    """One-line rendering of a tool call's arguments (nested dicts inlined)."""
+    parts = []
+    for key, value in args.items():
+        if isinstance(value, dict):
+            inner = ", ".join(f"{k}={v!r}" for k, v in value.items())
+            parts.append(f"{key}={{{inner}}}")
+        else:
+            parts.append(f"{key}={value!r}")
+    return ", ".join(parts)
+
+
+def clip(text, width: int = 100) -> str:
+    """Collapse whitespace and truncate - keeps the inspector readable."""
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= width else flat[: width - 1] + "…"
+
+
+def apply_stack(stack: list, instruction) -> list:
+    """Display-only mirror of update_dialog_stack (the real reducer lives in
+    agentic.py). Lets the inspector show the transition as it lands."""
+    if instruction is None or instruction == []:
+        return stack
+    if instruction == "pop":
+        return stack[:-1]
+    return stack + [instruction]
+
+
+def print_patch(update: dict, stack: list) -> list:
+    """Inspector: one node's patch in plain language.
+
+    `update` is exactly what the node returned, so this prints what that node
+    wrote - not the whole board.
+    """
+    if "dialog_state" in update:
+        stack = apply_stack(stack, update["dialog_state"])
+        print(f"    [stack: {' -> '.join(stack) or '(empty)'}]")
+    for message in update.get("messages", []):
+        calls = getattr(message, "tool_calls", None)
+        if calls:
+            for call in calls:
+                print(f"    ACT {call['name']}({fmt_args(call.get('args', {}))})")
+        elif type(message).__name__ == "ToolMessage":
+            print(f"    OBSERVE {clip(message.content, 90)}")
+        elif message.content:
+            print(f"    says: {clip(message.content)}")
+    return stack
+
+
+def run_multi_turn(app, text: str, config: dict, stack: list, first: bool) -> list:
+    """One turn: send the line, stream the two-loop machine, print the trace."""
+    payload = {"messages": [HumanMessage(content=text)]}
+    if first:
+        payload.update(LIVE_CONTEXT)   # context fields ride the first turn only
+
+    print(f"you:  {text}")
+    for chunk in app.stream(payload, config, stream_mode="updates"):
+        for node_name, update in chunk.items():
+            print(f"  node -> {node_name}")
+            stack = print_patch(update, stack)
+
+    values = app.get_state(config).values
+    stack = values.get("dialog_state") or []      # authoritative, post-turn
+    last = values["messages"][-1]
+    print(f"bot:  {last.content or '(no text answer)'}")
+    print(f"  (board holds {len(values['messages'])} messages)\n")
+    return stack
+
+
+def chat_multi() -> None:
+    """The showable one: talk to the real multi-agent system in the terminal."""
+    from agentic_graph import build_agentic_graph
+
+    if not (has_api_key() or FAKE_LLM):
+        sys.exit("No OPENAI_API_KEY and FAKE_LLM unset - copy env.example to .env.")
+
+    app = build_agentic_graph()
+    config = {"configurable": {"thread_id": LIVE_THREAD}}
+    stack: list = []
+    print(f"FPT multi-agent chat - thread {LIVE_THREAD!r}, Ctrl-C to exit")
+    print("(Primary Assistant routes you; the Ticket agent opens tickets.)\n")
+    first = True
+    while True:
+        try:
+            text = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not text:
+            continue
+        if text.lower() in ("quit", "exit"):
+            break
+        stack = run_multi_turn(app, text, config, stack, first)
+        first = False
+
+
+def chat() -> None:
+    if not (has_api_key() or FAKE_LLM):
+        sys.exit("No OPENAI_API_KEY and FAKE_LLM unset - copy env.example to .env.")
+    app = build_graph()
+    config = {"configurable": {"thread_id": THREAD_ID}}
+    name = input("your name: ").strip() or "friend"
+    print(f"chatting as {name} (thread {THREAD_ID!r}, Ctrl-C to exit)")
+    first = True
+    while True:
+        try:
+            text = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not text:
+            continue
+        run_turn(app, text, config, with_context=first, user_name=name)
+        first = False
+
+
+if __name__ == "__main__":
+    if "--ping" in sys.argv:
+        if not has_api_key():
+            sys.exit("No OPENAI_API_KEY found. Copy env.example to .env, set it, rerun.")
+        from config import CHATBOT_MODEL, get_llm
+
+        print(f"Pinging {CHATBOT_MODEL} ...")
+        reply = get_llm(temperature=0).invoke("Reply with exactly: pong")
+        print(f"Reply: {reply.content}")
+    elif "--demo" in sys.argv:
+        demo()
+    elif "--research" in sys.argv:
+        research_demo()
+    elif "--multi" in sys.argv:
+        multi_demo()
+    elif "--basic" in sys.argv:
+        chat()
+    else:
+        chat_multi()

@@ -1,0 +1,7 @@
+# Base plumbing only. Roadmap stages append here when you take over:
+#   stage 1: langgraph>=1.0
+#   stage 3: langchain-tavily
+#   stage 6: faiss-cpu, sentence-transformers
+langchain-openai>=1.0
+python-dotenv>=1.0
+langgraph>=1.0

@@ -1,0 +1,9 @@
+{
+  "dependencies": ["."],
+  "env": ".env",
+  "graphs": {
+    "a01-chatbot": "./graph.py:build_graph",
+    "a02-research": "./research_graph.py:build_research_graph",
+    "a03-chatbot": "./agentic_graph.py:build_agentic_graph"
+  }
+}
