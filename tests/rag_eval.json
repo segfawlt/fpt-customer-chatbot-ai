@@ -1,0 +1,138 @@
+[
+  {
+    "id": "hr_hours",
+    "category": "direct_lookup",
+    "query": "What are the standard working hours and core hours at FPT Software?",
+    "expected_sources": ["fpt_hr_policy.md"],
+    "expected_terms": ["08:30", "17:30", "09:30", "16:30"],
+    "should_refuse": false
+  },
+  {
+    "id": "hr_annual_leave",
+    "category": "direct_lookup",
+    "query": "How many days of annual leave do full-time employees get and how many carry over?",
+    "expected_sources": ["fpt_hr_policy.md"],
+    "expected_terms": ["15 days", "5 unused", "March 31"],
+    "should_refuse": false
+  },
+  {
+    "id": "hr_wfh_hr02",
+    "category": "exact_code",
+    "query": "Can interns work from home on Fridays, and what is form HR-02?",
+    "expected_sources": ["fpt_hr_policy.md"],
+    "expected_terms": ["not eligible", "HR-02"],
+    "should_refuse": false
+  },
+  {
+    "id": "hr_expense_fin04",
+    "category": "exact_code",
+    "query": "What is the meal allowance cap and deadline for form FIN-04 expense claims?",
+    "expected_sources": ["fpt_hr_policy.md"],
+    "expected_terms": ["15 calendar days", "350,000 VND", "FIN-04"],
+    "should_refuse": false
+  },
+  {
+    "id": "hr_sick_paraphrase",
+    "category": "paraphrase",
+    "query": "Do I need a doctor's note if I am absent because I am sick for 3 days?",
+    "expected_sources": ["fpt_hr_policy.md"],
+    "expected_terms": ["medical certificate", "2 consecutive days"],
+    "should_refuse": false
+  },
+  {
+    "id": "it_vpn_403",
+    "category": "exact_code",
+    "query": "How do I fix GlobalProtect error VPN-403?",
+    "expected_sources": ["fpt_it_security_policy.md"],
+    "expected_terms": ["VPN-403", "expired client certificate", "Certificates"],
+    "should_refuse": false
+  },
+  {
+    "id": "it_lockout_paraphrase",
+    "category": "paraphrase",
+    "query": "Why did my login get blocked after typing the wrong password several times?",
+    "expected_sources": ["fpt_it_security_policy.md"],
+    "expected_terms": ["5 consecutive failed", "30 minutes", "AUTH-423"],
+    "should_refuse": false
+  },
+  {
+    "id": "hr_leave_hr01",
+    "category": "exact_code",
+    "query": "Which form do I use to submit a leave request of 3 or more consecutive days, and how far in advance?",
+    "expected_sources": ["fpt_hr_policy.md"],
+    "expected_terms": ["HR-01", "FHR Portal", "3 working days"],
+    "should_refuse": false
+  },
+  {
+    "id": "cross_file_wfh_vpn",
+    "category": "cross_file",
+    "query": "Can an intern work from home, and how do I fix GlobalProtect error VPN-403?",
+    "expected_sources": ["fpt_hr_policy.md", "fpt_it_security_policy.md"],
+    "expected_terms": ["not eligible", "expired client certificate"],
+    "should_refuse": false
+  },
+  {
+    "id": "it_software_itsw01",
+    "category": "exact_code",
+    "query": "What is the request code for getting approved developer tools or IDE plugins installed on my corporate laptop?",
+    "expected_sources": ["fpt_it_security_policy.md"],
+    "expected_terms": ["IT-SW-01"],
+    "should_refuse": false
+  },
+  {
+    "id": "cross_file_multi",
+    "category": "multi_topic",
+    "query": "What is the password rotation period and can I upload .env files to personal Google Drive?",
+    "expected_sources": ["fpt_it_security_policy.md"],
+    "expected_terms": ["90 days", "prohibited"],
+    "should_refuse": false
+  },
+  {
+    "id": "pdf_fpt_founding",
+    "category": "pdf_lookup",
+    "query": "When was FPT Corporation founded, what was its original name in 1988, and when was it listed on HOSE?",
+    "expected_sources": ["fpt_japan_case_study.pdf"],
+    "expected_terms": ["13 September 1988", "Food Processing Technology", "2006"],
+    "should_refuse": false
+  },
+  {
+    "id": "pdf_japan_tsunami",
+    "category": "pdf_lookup",
+    "query": "How did FPT Chairman Truong Gia Binh respond after the 2011 tsunami in Japan and when was the Okinawa R&D center opened?",
+    "expected_sources": ["fpt_japan_case_study.pdf"],
+    "expected_terms": ["2015", "Okinawa", "2017"],
+    "should_refuse": false
+  },
+  {
+    "id": "pdf_foreign_revenue_2025",
+    "category": "pdf_lookup",
+    "query": "What was FPT Corporation's IT services revenue from foreign markets in 2025 and how did FPT counter Japanese yen depreciation?",
+    "expected_sources": ["fpt_japan_case_study.pdf"],
+    "expected_terms": ["35,382", "14.3%"],
+    "should_refuse": false
+  },
+  {
+    "id": "oos_weather",
+    "category": "out_of_scope",
+    "query": "What is the weather forecast in Hanoi tomorrow?",
+    "expected_sources": [],
+    "expected_terms": [],
+    "should_refuse": true
+  },
+  {
+    "id": "oos_lunch",
+    "category": "out_of_scope",
+    "query": "Can you order a pepperoni pizza to the 5th floor cafeteria?",
+    "expected_sources": [],
+    "expected_terms": [],
+    "should_refuse": true
+  },
+  {
+    "id": "oos_salary_negotiation",
+    "category": "out_of_scope",
+    "query": "How do I negotiate a higher salary with my manager during my performance review?",
+    "expected_sources": [],
+    "expected_terms": [],
+    "should_refuse": true
+  }
+]

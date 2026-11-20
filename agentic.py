@@ -22,7 +22,7 @@ from langgraph.graph import add_messages
 from typing_extensions import TypedDict
 
 # The only names the stack may hold. Task 5's routing tools produce these.
-AgentName = Literal["primary_assistant", "ticket_agent", "it_agent", "booking_agent"]
+AgentName = Literal["primary_assistant", "ticket_agent", "it_agent", "booking_agent", "faq_agent"]
 
 
 def update_dialog_stack(left: list[AgentName], right) -> list[AgentName]:
@@ -63,22 +63,27 @@ class AgenticState(TypedDict):
 def pop_dialog_state(state: AgenticState) -> dict:
     """A NODE (wired in Task 2+): returns control to the Primary Assistant.
 
-    Called after a specialist used the CompleteOrEscalate tool. The tool call
-    needs an answer (a ToolMessage) or the coordinator's next LLM call would
-    be malformed - so we answer it, then trigger the pop.
+    Called after a specialist used the CompleteOrEscalate tool. Every dangling
+    tool call on the last AIMessage needs an answer (a ToolMessage) or the
+    coordinator's next LLM call would be malformed - so we answer each one,
+    then trigger the pop.
     """
     messages = []
     last = state["messages"][-1] if state["messages"] else None
-    if last is not None and getattr(last, "tool_calls", None):
-        messages.append(
-            ToolMessage(
-                content="Resuming dialog with the Primary Assistant. "
-                "Reflect on the conversation so far and assist the user.",
-                tool_call_id=last.tool_calls[0]["id"],
+    for call in (getattr(last, "tool_calls", None) or []):
+        if call["name"] == "CompleteOrEscalate":
+            content = (
+                "Resuming dialog with the Primary Assistant. "
+                "Reflect on the conversation so far and assist the user."
             )
-        )
+        else:
+            content = (
+                f"Tool call '{call['name']}' canceled because the specialist "
+                "escalated back to the Primary Assistant."
+            )
+        messages.append(ToolMessage(content=content, tool_call_id=call["id"]))
     return {
-        "dialog_state": "pop",   # the reducer interprets this
+        "dialog_state": "pop",   # the reducer handles it
         "messages": messages,
     }
 

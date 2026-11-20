@@ -7,6 +7,7 @@ Modes:
   python main.py --demo        A01 scripted demo: routing paths + memory proof
   python main.py --research    A02 ReAct demo: multi-expert loop + seatbelt proof
   python main.py --multi       A03 scripted demo: the two-loop machine end to end
+  python main.py --faq [q]     Goal 1 standalone FAQ agent (one-shot or REPL)
   python main.py --ping        provider connectivity check (base scaffold)
 
 Every interactive mode needs OPENAI_API_KEY, or FAKE_LLM=1 for keyless
@@ -269,6 +270,50 @@ def chat_multi() -> None:
         first = False
 
 
+def run_faq_turn(app, question: str, config: dict) -> None:
+    """Run one turn against the standalone FAQ agent and print tool/answer trace."""
+    print(f"you:  {question}")
+    payload = {"messages": [HumanMessage(content=question)]}
+    for chunk in app.stream(payload, config, stream_mode="updates"):
+        for node_name, update in chunk.items():
+            print(f"  node -> {node_name}")
+            if isinstance(update, dict):
+                print_patch(update, [])
+    values = app.get_state(config).values
+    last = values["messages"][-1]
+    print(f"bot:  {last.content or '(no text answer)'}\n")
+
+
+def chat_faq(initial_question: str | None = None) -> None:
+    """Goal 1c: Standalone FAQ agent CLI (single-shot if question passed, else REPL)."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from faq_agent import build_faq_agent
+
+    if not has_api_key():
+        sys.exit("No OPENAI_API_KEY found. Copy env.example to .env, set it, rerun.")
+
+    app = build_faq_agent(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "faq-cli"}, "recursion_limit": 16}
+
+    if initial_question:
+        run_faq_turn(app, initial_question, config)
+        return
+
+    print("FPT FAQ Policy Agent - thread 'faq-cli', Ctrl-C to exit\n")
+    while True:
+        try:
+            text = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not text:
+            continue
+        if text.lower() in ("quit", "exit"):
+            break
+        run_faq_turn(app, text, config)
+
+
 def chat() -> None:
     if not (has_api_key() or FAKE_LLM):
         sys.exit("No OPENAI_API_KEY and FAKE_LLM unset - copy env.example to .env.")
@@ -304,6 +349,14 @@ if __name__ == "__main__":
         research_demo()
     elif "--multi" in sys.argv:
         multi_demo()
+    elif "--faq" in sys.argv:
+        idx = sys.argv.index("--faq")
+        rest = [arg for arg in sys.argv[idx + 1 :] if not arg.startswith("--")]
+        chat_faq(" ".join(rest) if rest else None)
+    elif "--ui" in sys.argv:
+        from ui_server import run_ui_server
+
+        run_ui_server(port=4180)
     elif "--basic" in sys.argv:
         chat()
     else:

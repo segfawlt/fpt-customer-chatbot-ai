@@ -33,7 +33,7 @@ understand what it does without asking.
 - **Provider plumbing is ours, not the roadmap's**: everything vendor-specific
   lives in `config.py` + `.env` (`env.example` is the template). Provider is
   OpenRouter via OpenAI-compatible `ChatOpenAI` (decision D1 in
-  `~/Projects/ai-roadmap/final-project-notes.md`). Never hardcode a vendor or
+  `../roadmap-docs/final-project-notes.md`). Never hardcode a vendor or
   model in node code.
 - **`FAKE_LLM=1` offline mode**: any code that calls the LLM must work with
   `FAKE_LLM=1` (canned replies) so the machine can be verified keyless before
@@ -57,9 +57,9 @@ understand what it does without asking.
 ## Scope guardrails
 
 - Roadmap-covered concepts (LangGraph patterns, RAG, agents) follow the spec in
-  `~/Projects/ai-roadmap/ai/agents/practice/*.md` — don't invent architecture
+  `../roadmap-docs/ai/agents/practice/*.md` — don't invent architecture
   beyond the current stage.
 - Decisions and deviations are logged in
-  `~/Projects/ai-roadmap/final-project-notes.md` (D1–D6). Read it before making
+  `../roadmap-docs/final-project-notes.md` (D1–D6). Read it before making
   structural choices; log new decisions there.
 - Never commit `.env`; `data/*.pdf` stays gitignored too.

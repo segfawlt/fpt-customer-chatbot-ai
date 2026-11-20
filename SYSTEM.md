@@ -6,9 +6,9 @@ that?", "where does the stack get pushed?", "what's missing?" — can be answere
 from this one file instead of re-reading the code.
 
 - **Companion docs:** `AGENTS.md` (how to write code here), `README.md` (setup),
-  `~/Projects/ai-roadmap/final-project-notes.md` (findings + decisions D1–D11).
-- **Status as of:** 2026-11-13.
-- **Scope:** AI Core only. No FastAPI, no Docker, no database yet.
+  `../roadmap-docs/final-project-notes.md` (findings + decisions D1–D11).
+| **Status as of:** 2026-11-20.
+- **Scope:** AI Core (A01–A03 + Goal 1 RAG/FAQ Agent) + dev `chat-platform` UI bridge (`ui_server.py`).
 
 ---
 
@@ -19,10 +19,11 @@ from this one file instead of re-reading the code.
 | The 30-second version of the system | §1 |
 | The shared vocabulary (whiteboard, clerk, locker…) | §2 |
 | How the LLM is wired / how offline mode works | §3 |
-| What the three machines are and how they differ | §4 |
+| What the four machines are and how they differ | §4 |
 | Every detail of machine 1 (A01) | §5 |
 | Every detail of machine 2 (A02) | §6 |
-| Every detail of machine 3 (A03 — the product) | §7 |
+| Every detail of machine 3 (A03 — multi-agent baseline) | §7 |
+| The RAG pipeline, optimizations & FAQ agent (Goal 1) | §7B |
 | Where each defense layer actually lives in code | §8 |
 | What every file is for | §9 |
 | How to run each mode | §10 |
@@ -89,12 +90,12 @@ The only file that knows a vendor exists.
 
 | Thing | Where | What it does |
 |---|---|---|
-| `BASE_URL` | `config.py:14` | `OPENAI_BASE_URL` env, default `https://openrouter.ai/api/v1` |
-| `CHATBOT_MODEL` | `config.py:15` | `CHATBOT_MODEL` env, default `openai/gpt-4o-mini` |
-| `API_KEY` | `config.py:16` | `OPENAI_API_KEY` env |
-| `FAKE_LLM` | `config.py:20` | true when env is `1/true/yes` |
-| `has_api_key()` | `config.py:23` | guard used by every interactive entry point |
-| `get_llm(temperature=0.7, **kw)` | `config.py:27` | the **one** constructor for every agent |
+| `BASE_URL` | `config.py:20` | `OPENAI_BASE_URL` env, default `https://openrouter.ai/api/v1` |
+| `CHATBOT_MODEL` | `config.py:21` | `CHATBOT_MODEL` env, default `openai/gpt-4o-mini` |
+| `API_KEY` | `config.py:24` | `OPENAI_API_KEY` env |
+| `FAKE_LLM` | `config.py:28` | true when env is `1/true/yes` |
+| `has_api_key()` | `config.py:31` | guard used by every interactive entry point |
+| `get_llm(temperature=0.7, **kw)` | `config.py:35` | the **one** constructor for every agent |
 
 **Why it exists:** the roadmap assumes an Anthropic/OpenAI key; we use
 OpenRouter, which is OpenAI-compatible. Putting the vendor behind one factory
@@ -484,6 +485,69 @@ Everything else is unchanged.
 
 ---
 
+## §7B. Machine 4 (Goal 1) — RAG Pipeline, Optimizations & Standalone FAQ Agent
+
+Unlike machines 1–3, Goal 1 has **no `FAKE_LLM` branches**. Offline correctness is
+tested via deterministic `pytest` fixtures (`HashEmbeddings` + `tmp_path`), and
+live accuracy is measured against OpenRouter via `rag.eval_runner`.
+
+### §7B.1 Multi-file ingestion & PDF optimizations (`rag/ingest.py`, `config.py`)
+
+```
+data/ (.md, .pdf, .txt)
+  ├── .md  -> MarkdownHeaderTextSplitter (#, ##, ###) -> preserves section path
+  ├── .pdf -> pypdf.PdfReader -> _clean_pdf_text()    -> section = p.<N>
+  └── .txt -> full file read                          -> section = Full Text
+        │
+        ▼
+RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=100, keep_separator="end")
+  -> prepend "[source > section]\n" + assign deterministic chunk_id = "{source}:{idx}"
+        │
+        ▼
+OpenRouter embeddings (nvidia/nemotron-3-embed-1b:free, 2048-d, chunk_size=64,
+  check_embedding_ctx_length=False) -> local Chroma (storage/chroma/, hnsw:space=cosine)
+```
+
+Key ingestion optimizations:
+1. **`_clean_pdf_text()` (`rag/ingest.py`):** `pypdf` extracts multi-span PDFs with `\n \n` between single words, causing `RecursiveCharacterTextSplitter` to split mid-sentence (`212` fragmented chunks). `re.sub(r"\n \n(?! )", " ", raw)` + whitespace normalization recovers clean prose (`179` chunks) while keeping real paragraph breaks.
+2. **`keep_separator="end"`:** Keeps sentence periods attached to the end of the preceding chunk instead of leaving leading `". "` on the next chunk.
+3. **Contextual prefix & deterministic `chunk_id`:** Prepending `[source > section]` ensures both dense embeddings and BM25 know which file/section a chunk belongs to, while `{source}:{idx}` gives RRF a stable merge key.
+4. **Embedding config (`config.py`):** `check_embedding_ctx_length=False` prevents `tiktoken` from crashing on OpenRouter model slugs; `chunk_size=64` batches 64 chunks in ~2.2s instead of 16 at a time.
+
+### §7B.2 Hybrid retrieval, reranking & OOS cutoff (`rag/retriever.py`)
+
+```
+query ──┬──► Chroma MMR (fetch_k=20, k=8, lambda_mult=0.6) ──┐
+        └──► BM25Okapi (k=8, hyphen-aware tokenize())      ──┴──► rrf_fuse() [keyed on chunk_id]
+                                                                        │
+                                                                 top ~10 candidates
+                                                                        │
+                                                                        ▼
+                                                     OpenRouter /rerank (nemotron-3.5-rerank-8b:free)
+                                                       ├── ranked non-empty -> filter score >= 0.038 -> top_n=4
+                                                       └── exception/empty  -> rrf_fallback (top 4 RRF)
+```
+
+Key retrieval optimizations:
+1. **Hyphen-aware `tokenize()`:** Indexes both `vpn-403` and `vpn` + `403`, catching exact form/error codes (`HR-01`, `HR-02`, `FIN-04`, `VPN-403`) that dense embeddings blur.
+2. **`rrf_fuse()` keyed on `chunk_id`:** Fuses Chroma MMR (diverse semantic candidates) and BM25 (exact lexical matches) using `1 / (60 + rank)`. Using `chunk_id` rather than `id(doc)` avoids duplicate entries when the same chunk comes from Chroma vs. BM25's in-memory list.
+3. **Calibrated `min_score=0.038` cutoff (`PolicyRetriever`):** Across golden evals, in-scope chunks scored `0.0633–0.2537` (secondary multi-part chunks down to `0.0387`), while out-of-scope queries scored `<= 0.0344`. Filtering `< 0.038` turns noisy OOS chunks into `k=0` (`"No relevant FPT policy documents found"`).
+4. **No silent OOS leak to fallback:** Checking `if ranked: return reranked_docs` guarantees that an out-of-scope query filtered down to `[]` returns `[]` directly instead of falling through into `rrf_fallback`.
+
+### §7B.3 How the FAQ Agent is built (`faq_agent.py`)
+
+- **Factory:** `build_faq_agent(checkpointer=None, max_searches_per_turn=2)` uses LangChain 1.x `create_agent(...)` with `get_llm(temperature=0)` and `[search_policies]`.
+- **Stateless by design:** `checkpointer=None` by default so Goal 3's parent `StateGraph` owns persistence (`SqliteSaver`); standalone CLI (`--faq`) and `ui_server.py` pass `InMemorySaver()`.
+- **Loop guard (`ToolCallLimitMiddleware` + `recursion_limit=16`):** Small free models loop on `search_policies` when an out-of-scope topic sounds policy-related or when a document only partially covers a question. `ToolCallLimitMiddleware(tool_name="search_policies", run_limit=2, exit_behavior="continue")` blocks a 3rd search in the same turn with a `ToolMessage` directive, forcing a grounded final answer. `recursion_limit=16` accommodates the middleware's extra `.after_model` graph step (`3` steps per tool call).
+- **Prompt discipline (`FAQ_PROMPT`):** Converts user questions into concise keywords, decomposes multi-part questions, requires `[source > section]` citations, and instructs partial-coverage honesty (state what the document covers and note omitted sub-cases).
+- **Studio registration (`langgraph.json`):** `get_faq_graph()` zero-arg wrapper exposes `"faq-agent"` to `python -m langgraph_cli dev`.
+
+### §7B.4 Live Chat Platform UI Bridge (`ui_server.py`, `main.py --ui`)
+
+Serves `roadmap-docs/chat-platform/` at `/` and implements the `/backend-api/*` REST + SSE contract (`auth/login`, `auth/register`, `conversations`, `conversation/{id}`, `POST /backend-api/f/conversation`) backed by `FAQ_AGENT` + `InMemorySaver` with a 1-attempt 2s retry on transient OpenRouter `429` rate limits.
+
+---
+
 ## §8. Defense layers (D8) — where each one actually lives
 
 Principle: **a bad call is information, not an exception.** Failures route back
@@ -508,50 +572,69 @@ Related backstops that are *not* counted as defense layers:
 
 | File | Lines | Role |
 |---|---|---|
-| `config.py` | 35 | provider factory; the only vendor-aware file |
-| `state.py` | 32 | A01 whiteboard |
-| `nodes.py` | 96 | A01 workers + routing |
-| `graph.py` | 48 | A01 wiring |
-| `experts.py` | 85 | A02 consultant tools + personas |
-| `research.py` | 107 | A02 coordinator + seatbelt |
-| `research_graph.py` | 38 | A02 wiring (the loop) |
-| `agentic.py` | 128 | A03 state, stack reducer, return node, context injection, `CompleteOrEscalate` |
-| `ticket_tools.py` | 159 | A03 four tools + mock store |
-| `agents.py` | 227 | A03 nodes, handoffs, fallback executor, routing, FAKE scripts |
-| `agentic_graph.py` | 83 | A03 wiring (both loops) |
-| `main.py` | 311 | entry points: ping / demos / two REPLs |
-| `AGENTS.md` | 66 | how to write code here (teaching-first rules) |
-| `langgraph.json` | 9 | LangGraph Studio registration of all three graphs |
-| `requirements.txt` | 7 | langchain-openai, python-dotenv, langgraph |
+| `config.py` | 86 | provider factory; the only vendor-aware file |
+| `state.py` | 31 | A01 whiteboard |
+| `nodes.py` | 95 | A01 workers + routing |
+| `graph.py` | 47 | A01 wiring |
+| `experts.py` | 84 | A02 consultant tools + personas |
+| `research.py` | 106 | A02 coordinator + seatbelt |
+| `research_graph.py` | 37 | A02 wiring (the loop) |
+| `agentic.py` | 127 | A03 state, stack reducer, return node, context injection, `CompleteOrEscalate` |
+| `ticket_tools.py` | 158 | A03 four tools + mock store |
+| `agents.py` | 226 | A03 nodes, handoffs, fallback executor, routing, FAKE scripts |
+| `agentic_graph.py` | 82 | A03 wiring (both loops) |
+| `rag/ingest.py` | 178 | Goal 1a: `.md`/`.pdf`/`.txt` ingestion, PDF normalization, Chroma persistence |
+| `rag/retriever.py` | 229 | Goal 1b: Chroma MMR + BM25 + RRF + OpenRouter rerank + `min_score=0.038` + `search_policies` |
+| `rag/eval_runner.py` | 103 | Golden retrieval Hit@4 + OOS filter + live FAQ agent smoke evaluation |
+| `faq_agent.py` | 91 | Goal 1c: `create_agent` FAQ specialist + `ToolCallLimitMiddleware` + `get_faq_graph()` |
+| `ui_server.py` | 208 | Starlette/Uvicorn `/backend-api/*` SSE bridge for `roadmap-docs/chat-platform/` |
+| `tests/test_rag.py` | 215 | 10 offline deterministic unit tests (`HashEmbeddings` + `tmp_path`) |
+| `tests/test_ui_server.py` | 105 | offline HTTP tests for `ui_server.py` (`TestClient`, stubbed FAQ agent) |
+| `tests/test_machines.py` | 189 | offline A01–A03 regression: `FAKE_LLM=1` scripts + pure helpers |
+| `tests/rag_eval.json` | 138 | 17 golden eval cases (11 `.md`, 3 `.pdf`, 3 OOS) |
+| `main.py` | 363 | entry points: ping / demos / REPLs / `--faq` / `--ui` |
+| `AGENTS.md` | 65 | how to write code here (teaching-first rules) |
+| `langgraph.json` | 10 | LangGraph Studio registration (A01–A03 + `faq-agent`) |
+| `requirements.txt` | 16 | LangChain 1.x, LangGraph 1.x, Chroma, BM25, pypdf, pytest |
 | `env.example` | — | `.env` template |
-| `data/` | — | RAG sources (`FSoft_HR.pdf` goes here; gitignored) |
+| `data/` | — | RAG sources (`.md` + gitignored `*.pdf`) |
 
 ---
 
 ## §10. Run book
 
 ```bash
-source .venv/bin/activate
+# ingest RAG corpus (data/ -> storage/chroma/)
+./.venv/bin/python -m rag.ingest
+
+# offline RAG unit tests (keyless)
+./.venv/bin/pytest -v tests/test_rag.py
+
+# live golden retrieval + FAQ agent eval
+./.venv/bin/python -m rag.eval_runner
+
+# standalone FAQ CLI & live chat-platform web UI (port 4180)
+./.venv/bin/python main.py --faq "Can interns work from home on Fridays?"
+./.venv/bin/python main.py --ui
+
+# LangGraph Studio dev server
+./.venv/bin/python -m langgraph_cli dev --port 2024
 
 # provider check (needs a key)
-python main.py --ping
+./.venv/bin/python main.py --ping
 
-# machine 1
-python main.py --demo          # routing paths + memory proof
-python main.py --basic         # interactive keyword chatbot
-
-# machine 2
-python main.py --research      # ReAct loop + seatbelt proof
-
-# machine 3
-python main.py                 # DEFAULT: interactive multi-agent chat + inspector
-python main.py --multi         # scripted two-turn demo
+# machines 1–3
+./.venv/bin/python main.py --demo          # routing paths + memory proof
+./.venv/bin/python main.py --basic         # interactive keyword chatbot
+./.venv/bin/python main.py --research      # ReAct loop + seatbelt proof
+./.venv/bin/python main.py                 # DEFAULT: interactive multi-agent chat + inspector
+./.venv/bin/python main.py --multi         # scripted two-turn demo
 
 # keyless variants (no API key, no tokens)
-FAKE_LLM=1 python main.py --demo
-FAKE_LLM=1 python main.py --research
-FAKE_LLM=1 python main.py --multi
-FAKE_LLM=1 python main.py
+FAKE_LLM=1 ./.venv/bin/python main.py --demo
+FAKE_LLM=1 ./.venv/bin/python main.py --research
+FAKE_LLM=1 ./.venv/bin/python main.py --multi
+FAKE_LLM=1 ./.venv/bin/python main.py
 ```
 
 In the REPL: `quit` / `exit` / Ctrl-C / Ctrl-D to leave.
@@ -569,10 +652,14 @@ In the REPL: `quit` / `exit` / Ctrl-C / Ctrl-D to leave.
 | 2026-11-13 | `--research` (keyed, budget 1) | seatbelt cut the loop after 1 coordinator turn |
 | 2026-11-13 | `--multi` (keyed) | turn 2 re-entered `ticket_agent` directly (D11), `create_ticket` with email injected, ticket stored |
 | 2026-11-13 | schema wire-format check | nested `CreateTicket` schema inlines correctly via `convert_to_openai_tool` (my `.args` test was the bug, not the code) |
+| 2026-11-20 | `pytest -v tests/test_rag.py` | **9 passed in 12.30s** (hyphen tokenization, RRF `chunk_id`, rerank fallback, `min_score` OOS cutoff, idempotent reset, `.txt` & `_clean_pdf_text`) |
+| 2026-11-20 | `python -m rag.ingest` | **187 chunks** across 3 files (`fpt_hr_policy.md`: 5, `fpt_it_security_policy.md`: 3, `fpt_japan_case_study.pdf`: 179) |
+| 2026-11-20 | `python -m rag.eval_runner` | **Hit@4: 11/11 (100%)** (`0.0633–0.2537`), **OOS filtered (`k=0`): 2/2 (100%)**, and 3 FAQ smoke checks passed |
+| 2026-11-20 | `main.py --ui` (:4180) | `GET /` `200`, `/backend-api/conversations` `200`, SSE `/backend-api/f/conversation` streamed PDF facts citing `[fpt_japan_case_study.pdf > p.8]` |
 
 Defenses exercised live: layer 1 (bogus status → `ValidationError` at the
 boundary), layer 2 (missing creds / unknown ticket id → `TOOL ERROR`
-observations), layer 3 (seatbelt), plus D11 re-entry.
+observations), layer 3 (seatbelt + `ToolCallLimitMiddleware` on `faq_agent`), plus D11 re-entry.
 
 Known cosmetic issue: the model often skips visible THINK prose (empty
 `content` before `tool_calls`). The ReAct chain is still correct — message
@@ -584,20 +671,18 @@ types carry it.
 
 | Missing | Blocks on | Notes |
 |---|---|---|
-| **A04 — HITL interrupts** | nothing | defense layer 4: pause before `create_ticket` |
-| **A04 — durable persistence** | nothing | swap `InMemorySaver` → `SqliteSaver` so conversations survive restarts |
-| **Booking agent** (A03 T3) | nothing | ticket clone; schemas already exist |
-| **IT Support agent** (A03 T4) | Tavily API key | first live external data source |
-| **FAQ agent** (A03 T4) | RAG corpus (the PDF) | needs stage 6 first |
-| **FAISS response cache** (stage 6 / exam Task 5) | nothing hard | first non-LLM component in the AI path |
-| **PDF ingestion** | `data/FSoft_HR.pdf` (D2) | placeholder; code must not assume page count |
-| **Outer-loop seatbelt** | nothing | only `recursion_limit=25` today |
-| **FastAPI backend / Docker / Kong** (stage 8) | optional | explicitly deferred (D5) |
-| **Git history** | — | repo has **zero commits**; everything is untracked |
+| **Goal 2 — Booking agent** (`create_agent`) | nothing | `BookRoom` (future datetime validation), `TrackBooking`, `UpdateBooking`, `CancelBooking` + `InjectedState` |
+| **Goal 2 — IT Support agent** (`create_agent`) | `TAVILY_API_KEY` | `TavilySearch(max_results=5, search_depth="advanced")` + `search_policies` |
+| **Goal 2 — Ticket agent refactor** (`create_agent`) | nothing | add `InjectedState` to `ticket_tools.py`, retire `agents.py` boilerplate |
+| **Goal 3 — Parent multi-agent `StateGraph`** | Goal 2 | unite Primary + 4 `create_agent` subgraphs via `Command` handoffs, D11 re-entry, outer handoff limit |
+| **Goal 4 — HITL interrupts** | Goal 3 | defense layer 4: native `interrupt()` inside mutating Ticket/Booking tools |
+| **Goal 4 — FAISS response cache** | Goal 2/3 | `0.85` similarity threshold, 24h TTL for FAQ & IT Support |
+| **Goal 4 — Durable `SqliteSaver` persistence** | Goal 3 | swap `InMemorySaver` → `SqliteSaver` (`storage/checkpoints.db`) + thread management |
+| **FastAPI backend / Docker / Kong** (Goal 5) | optional | deferred (D5); `ui_server.py` provides a dev bridge until then |
 
 ---
 
-## §13. Decisions (full text in `~/Projects/ai-roadmap/final-project-notes.md`)
+## §13. Decisions (full text in `../roadmap-docs/final-project-notes.md`)
 
 | # | Decision |
 |---|---|
