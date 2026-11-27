@@ -491,48 +491,61 @@ Unlike machines 1–3, Goal 1 has **no `FAKE_LLM` branches**. Offline correctnes
 tested via deterministic `pytest` fixtures (`HashEmbeddings` + `tmp_path`), and
 live accuracy is measured against OpenRouter via `rag.eval_runner`.
 
-### §7B.1 Multi-file ingestion & PDF optimizations (`rag/ingest.py`, `config.py`)
+### §7B.1 Multi-file & multimodal ingestion (`rag/ingest.py`, `rag/multimodal.py`, `config.py`)
 
 ```
-data/ (.md, .pdf, .txt)
-  ├── .md  -> MarkdownHeaderTextSplitter (#, ##, ###) -> preserves section path
-  ├── .pdf -> pypdf.PdfReader -> _clean_pdf_text()    -> section = p.<N>
-  └── .txt -> full file read                          -> section = Full Text
+data/ (.md, .pdf, .txt, .png, .jpg, .jpeg, .webp)
+  ├── .md             -> MarkdownHeaderTextSplitter (#, ##, ###) -> modality="text"
+  ├── .pdf            -> PyMuPDF extract_pdf_multimodal()
+  │                      ├── tables -> GFM Markdown table           -> modality="table"
+  │                      ├── digital text (>=50 ch)                -> modality="text"
+  │                      ├── scanned (<50 ch) -> RapidOCR ONNX     -> modality="ocr"
+  │                      └── images (>=120px, <3 pages) -> SHA-256 cache -> OpenRouter VLM / RapidOCR fallback
+  ├── .png/.jpg/.webp -> load_image_file() (SHA-256 cache -> VLM / OCR)
+  └── .txt            -> full file read                          -> modality="text"
         │
         ▼
-RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=100, keep_separator="end")
-  -> prepend "[source > section]\n" + assign deterministic chunk_id = "{source}:{idx}"
+chunk_documents(chunk_size=700, chunk_overlap=100, keep_separator="end")
+  -> preserves table chunks whole up to 1,400 chars
+  -> prepend "[source > section]\n" + attach modality + chunk_id = "{source}:{idx}"
         │
         ▼
-OpenRouter embeddings (nvidia/nemotron-3-embed-1b:free, 2048-d, chunk_size=64,
+OpenRouter embeddings (nvidia/nemotron-3.5-embed-1b:free, 2048-d, chunk_size=64,
   check_embedding_ctx_length=False) -> local Chroma (storage/chroma/, hnsw:space=cosine)
 ```
 
 Key ingestion optimizations:
-1. **`_clean_pdf_text()` (`rag/ingest.py`):** `pypdf` extracts multi-span PDFs with `\n \n` between single words, causing `RecursiveCharacterTextSplitter` to split mid-sentence (`212` fragmented chunks). `re.sub(r"\n \n(?! )", " ", raw)` + whitespace normalization recovers clean prose (`179` chunks) while keeping real paragraph breaks.
-2. **`keep_separator="end"`:** Keeps sentence periods attached to the end of the preceding chunk instead of leaving leading `". "` on the next chunk.
-3. **Contextual prefix & deterministic `chunk_id`:** Prepending `[source > section]` ensures both dense embeddings and BM25 know which file/section a chunk belongs to, while `{source}:{idx}` gives RRF a stable merge key.
-4. **Embedding config (`config.py`):** `check_embedding_ctx_length=False` prevents `tiktoken` from crashing on OpenRouter model slugs; `chunk_size=64` batches 64 chunks in ~2.2s instead of 16 at a time.
+1. **`_clean_pdf_text()` / `clean_extracted_text()`:** Collapses word-per-line `\n \n` artifacts while keeping real paragraph breaks.
+2. **Table integrity + `keep_separator="end"`:** Preserves Markdown tables intact up to `1,400` chars so rows stay joined to column headers, and keeps sentence periods attached at chunk ends.
+3. **Noise & cost guards (`rag/multimodal.py`):** Skips `< 120×120` icons and repeated `>= 3`-page header/footer logos, runs RapidOCR conditionally on scanned pages, caches VLM captions by SHA-256 under `storage/media_cache/`, and logs `WARNING` on VLM errors before falling back to OCR.
+4. **Contextual prefix, modality & deterministic `chunk_id`:** Prepending `[source > section]` gives embeddings and BM25 shared context while tagging `modality` (`text`, `table`, `ocr`, `image_caption`) in retrieved observations.
+5. **Embedding config (`config.py`):** `check_embedding_ctx_length=False` prevents `tiktoken` from crashing on OpenRouter model slugs; `chunk_size=64` batches 64 chunks cleanly; `_EOL_EMBEDDING_FALLBACKS` warns and redirects retired slugs.
 
-### §7B.2 Hybrid retrieval, reranking & OOS cutoff (`rag/retriever.py`)
+### §7B.2 Hybrid retrieval, query transform, reranking & guardrails (`rag/`)
 
-```
-query ──┬──► Chroma MMR (fetch_k=20, k=8, lambda_mult=0.6) ──┐
-        └──► BM25Okapi (k=8, hyphen-aware tokenize())      ──┴──► rrf_fuse() [keyed on chunk_id]
-                                                                        │
-                                                                 top ~10 candidates
-                                                                        │
-                                                                        ▼
-                                                     OpenRouter /rerank (nemotron-3.5-rerank-8b:free)
-                                                       ├── ranked non-empty -> filter score >= 0.038 -> top_n=4
-                                                       └── exception/empty  -> rrf_fallback (top 4 RRF)
+```text
+query ─► check_input_guardrail() ─► QueryTransformer (multi_query / decompose / hyde / auto / none)
+                                           │
+                   1 batched embed_documents(dense_queries)
+                   ├──► Chroma MMR per dense query (fetch_k=20, k=8, lambda_mult=0.6) ──┐
+                   └──► BM25Okapi per search query (k=8, hyphen-aware tokenize())      ──┴──► rrf_fuse_lists() [chunk_id]
+                                                                                                    │
+                                                                                         top ~12 candidates
+                                                                                                    │
+                                                                                                    ▼
+                                                                     OpenRouter /rerank against ORIGINAL query (top_n=4)
+                                                                       ├── score >= 0.038 ─► reorder_lost_in_middle() [1,3,4,2]
+                                                                       ├── all < 0.038    ─► [] (OOS filtered, no fallback)
+                                                                       └── error / empty  ─► log WARNING ─► rrf_fallback ─► reorder
 ```
 
 Key retrieval optimizations:
-1. **Hyphen-aware `tokenize()`:** Indexes both `vpn-403` and `vpn` + `403`, catching exact form/error codes (`HR-01`, `HR-02`, `FIN-04`, `VPN-403`) that dense embeddings blur.
-2. **`rrf_fuse()` keyed on `chunk_id`:** Fuses Chroma MMR (diverse semantic candidates) and BM25 (exact lexical matches) using `1 / (60 + rank)`. Using `chunk_id` rather than `id(doc)` avoids duplicate entries when the same chunk comes from Chroma vs. BM25's in-memory list.
-3. **Calibrated `min_score=0.038` cutoff (`PolicyRetriever`):** Across golden evals, in-scope chunks scored `0.0633–0.2537` (secondary multi-part chunks down to `0.0387`), while out-of-scope queries scored `<= 0.0344`. Filtering `< 0.038` turns noisy OOS chunks into `k=0` (`"No relevant FPT policy documents found"`).
-4. **No silent OOS leak to fallback:** Checking `if ranked: return reranked_docs` guarantees that an out-of-scope query filtered down to `[]` returns `[]` directly instead of falling through into `rrf_fallback`.
+1. **Code-level query transformation (`rag/query_transform.py`):** Supports `multi_query` (default), `decompose`, `hyde` (dense-only via `dense_extra_queries`), heuristic `auto`, and `none`, with `WARNING`-logged fallback to `[original_query]` on error.
+2. **Batched embeddings + `rrf_fuse_lists()`:** Calls `embed_documents(dense_queries)` once per retrieve call and merges all MMR and BM25 lists by `chunk_id`.
+3. **Hyphen-aware `tokenize()`:** Indexes both `vpn-403` and `vpn` + `403`, catching exact form/error codes (`HR-01`, `HR-02`, `FIN-04`, `VPN-403`) that dense embeddings blur.
+4. **Calibrated `min_score=0.038` cutoff on `original_query`:** Reranks strictly against the unmodified user query so query expansion boosts recall without letting out-of-scope queries drift above `0.038`.
+5. **Explicit fallback `WARNING` logging + U-shape reorder:** Logs `WARNING` with exception details before falling back to RRF, and applies `reorder_lost_in_middle()` (`[1, 3, 4, 2]`) with zero extra API calls.
+6. **Deterministic input guardrails (`rag/guardrails.py`):** Blocks empty, `>1000`-char, and prompt-injection inputs before LLM/retrieval calls without blocking legitimate IT `.env` policy questions.
 
 ### §7B.3 How the FAQ Agent is built (`faq_agent.py`)
 
@@ -579,16 +592,30 @@ Related backstops that are *not* counted as defense layers:
 | `experts.py` | 84 | A02 consultant tools + personas |
 | `research.py` | 106 | A02 coordinator + seatbelt |
 | `research_graph.py` | 37 | A02 wiring (the loop) |
-| `agentic.py` | 127 | A03 state, stack reducer, return node, context injection, `CompleteOrEscalate` |
-| `ticket_tools.py` | 158 | A03 four tools + mock store |
-| `agents.py` | 226 | A03 nodes, handoffs, fallback executor, routing, FAKE scripts |
-| `agentic_graph.py` | 82 | A03 wiring (both loops) |
-| `rag/ingest.py` | 178 | Goal 1a: `.md`/`.pdf`/`.txt` ingestion, PDF normalization, Chroma persistence |
-| `rag/retriever.py` | 229 | Goal 1b: Chroma MMR + BM25 + RRF + OpenRouter rerank + `min_score=0.038` + `search_policies` |
-| `rag/eval_runner.py` | 103 | Golden retrieval Hit@4 + OOS filter + live FAQ agent smoke evaluation |
-| `faq_agent.py` | 91 | Goal 1c: `create_agent` FAQ specialist + `ToolCallLimitMiddleware` + `get_faq_graph()` |
-| `ui_server.py` | 208 | Starlette/Uvicorn `/backend-api/*` SSE bridge for `roadmap-docs/chat-platform/` |
-| `tests/test_rag.py` | 215 | 10 offline deterministic unit tests (`HashEmbeddings` + `tmp_path`) |
+| `agentic.py` | ~130 | A03 state, stack reducer, return node, context injection, `CompleteOrEscalate` |
+| `ticket_tools.py` | ~185 | Ticket CRUD tools + mock store, email regex validation, `Pending -> InProgress -> Resolved/Canceled` guard |
+| `booking_tools.py` | ~175 | Room Booking CRUD tools + mock store, future-datetime validation, email regex, `Scheduled -> Finished/Canceled` guard |
+| `it_tools.py` | ~90 | IT Support `tavily_web_search` (`max_results=5`, `search_depth="advanced"`), strict no-RAG boundary, missing-key/outage `WARNING` fallback |
+| `agents.py` | ~290 | Routing schemas (`To*Assistant`), prompts, `make_tool_node_with_fallback`, specialist routers, `FAKE_LLM=1` scripts |
+| `agentic_graph.py` | ~135 | Complete 4-specialist `StateGraph` (`route_start`, Primary <-> Ticket/Booking/IT/FAQ) + `ask_multi_agent()` |
+| `rag/ingest.py` | ~255 | `.md`/`.pdf`/`.txt`/image ingestion, Multimodal table/OCR/VLM, Chroma + local GraphRAG (`storage/graph.json`) |
+| `rag/multimodal.py` | ~270 | Phase 1: PyMuPDF tables/images + RapidOCR + SHA-256 cached VLM (`describe_image`) + `WARNING` fallback |
+| `rag/graph_extract.py` | ~225 | Phase 2: Two-tier GraphRAG extraction (deterministic regex/entities + cached optional LLM triples) |
+| `rag/graph_store.py` | ~285 | Phase 2: Local NetworkX `MultiDiGraph` + JSON store (`storage/graph.json`) with generic-term OOS guard |
+| `rag/query_transform.py` | ~160 | Phase 0: `QueryTransformer` (`multi_query`, `decompose`, `hyde`, `auto`) + `WARNING` fallback |
+| `rag/guardrails.py` | ~70 | Phase 0: zero-LLM input length/empty/injection guardrails |
+| `rag/retriever.py` | ~385 | Hybrid MMR + BM25 + GraphRAG -> `rrf_fuse_lists` -> OpenRouter rerank + `WARNING` fallback -> U-shape reorder |
+| `rag/eval_runner.py` | ~225 | Golden retrieval Hit@4 (`--transform-mode`) + OOS filter + live FAQ agent smoke evaluation |
+| `docs/rag-phase0-architecture.md` | — | Phase 0 RAG design & learning guide |
+| `docs/rag-phase1-multimodal-guide.md` | — | Phase 1 Lean Multimodal RAG design & learning guide |
+| `docs/rag-phase2-graphrag-guide.md` | — | Phase 2 Local GraphRAG design & learning guide |
+| `docs/multi-agent-architecture.md` | — | 4-specialist Multi-Agent + Tavily IT Support architecture guide |
+| `faq_agent.py` | 95 | Goal 1c: standalone `create_agent` FAQ specialist + `ToolCallLimitMiddleware` + `get_faq_graph()` |
+| `ui_server.py` | ~225 | Starlette/Uvicorn `/backend-api/*` SSE bridge for `roadmap-docs/chat-platform/` wired to `ask_multi_agent()` |
+| `tests/test_rag.py` | ~435 | Offline deterministic RAG, transform, and guardrail unit tests |
+| `tests/test_multimodal.py` | ~195 | Offline multimodal table, OCR, logo filter, SHA-256 cache, and VLM fallback unit tests |
+| `tests/test_graph_rag.py` | ~130 | Offline GraphRAG extraction, JSON round-trip, cross-section query, OOS guard, and LLM cache/fallback tests |
+| `tests/test_multi_agent.py` | ~155 | Offline Booking, hardened Ticket, IT Tavily fallback/isolation, context injection, and 4-specialist graph tests |
 | `tests/test_ui_server.py` | 105 | offline HTTP tests for `ui_server.py` (`TestClient`, stubbed FAQ agent) |
 | `tests/test_machines.py` | 189 | offline A01–A03 regression: `FAKE_LLM=1` scripts + pure helpers |
 | `tests/rag_eval.json` | 138 | 17 golden eval cases (11 `.md`, 3 `.pdf`, 3 OOS) |
@@ -671,14 +698,11 @@ types carry it.
 
 | Missing | Blocks on | Notes |
 |---|---|---|
-| **Goal 2 — Booking agent** (`create_agent`) | nothing | `BookRoom` (future datetime validation), `TrackBooking`, `UpdateBooking`, `CancelBooking` + `InjectedState` |
-| **Goal 2 — IT Support agent** (`create_agent`) | `TAVILY_API_KEY` | `TavilySearch(max_results=5, search_depth="advanced")` + `search_policies` |
-| **Goal 2 — Ticket agent refactor** (`create_agent`) | nothing | add `InjectedState` to `ticket_tools.py`, retire `agents.py` boilerplate |
-| **Goal 3 — Parent multi-agent `StateGraph`** | Goal 2 | unite Primary + 4 `create_agent` subgraphs via `Command` handoffs, D11 re-entry, outer handoff limit |
-| **Goal 4 — HITL interrupts** | Goal 3 | defense layer 4: native `interrupt()` inside mutating Ticket/Booking tools |
-| **Goal 4 — FAISS response cache** | Goal 2/3 | `0.85` similarity threshold, 24h TTL for FAQ & IT Support |
-| **Goal 4 — Durable `SqliteSaver` persistence** | Goal 3 | swap `InMemorySaver` → `SqliteSaver` (`storage/checkpoints.db`) + thread management |
-| **FastAPI backend / Docker / Kong** (Goal 5) | optional | deferred (D5); `ui_server.py` provides a dev bridge until then |
+| **Goal 3 — FAISS response cache** | nothing | `0.85` similarity threshold, 24h TTL for FAQ & IT Support |
+| **Goal 4 — HITL interrupts** | nothing | defense layer 4: `interrupt_before` / confirmation gate on mutating Ticket & Booking tools |
+| **Goal 4 — Durable `SqliteSaver` persistence** | nothing | swap `InMemorySaver` → `SqliteSaver` (`checkpoints.db`) + thread management |
+| **MCP server / client** *(deferred)* | optional | expose FPT policy, ticket, and booking tools over `FastMCP` when requested |
+| **FastAPI backend / Docker / Kong** *(optional)* | optional | deferred (D5); `ui_server.py` provides a dev bridge until then |
 
 ---
 

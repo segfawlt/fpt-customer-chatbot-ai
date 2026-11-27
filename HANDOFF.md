@@ -74,13 +74,12 @@
 
 ## 5. Next Steps
 
-1. **Commit Goal 1** (`.gitignore` already ignores `data/*.pdf` and `storage/`).
-2. **Goal 2 — Remaining Specialists (`create_agent` + `InjectedState`):**
-   - **Booking Agent** (`booking_tools.py`, `booking_agent.py`): `BookRoom` (with future-datetime Pydantic validation), `TrackBooking`, `UpdateBooking`, `CancelBooking` (`Scheduled`/`Finished`/`Canceled`), `InjectedState` for `user_id`/`email`.
-   - **IT Support Agent** (`it_agent.py`): `TavilySearch(max_results=5, search_depth="advanced")` (needs `TAVILY_API_KEY` in `.env`, with graceful error-observation fallback) + `search_policies` for internal IT rules.
-   - **Ticket Agent Refactor** (`ticket_tools.py`, `ticket_agent.py`): add `InjectedState` to ticket tools, build via `create_agent`, retire `agents.py` boilerplate.
-3. **Goal 3 — Multi-Agent Orchestration:**
-   - Single parent `StateGraph(AgenticState)` uniting Primary Assistant + 4 `create_agent` subgraphs via `Command` handoffs, D11 stack-aware re-entry, and an outer handoff limit.
-4. **Goal 4 — HITL, Semantic Cache & SQLite:**
-   - Native `interrupt()` inside mutating Ticket/Booking tools, FAISS semantic cache (`0.85` threshold, 24h TTL) for FAQ/IT, and `SqliteSaver` (`storage/checkpoints.db`).
-5. **Goal 5 *(optional)*:** Production FastAPI + JWT + DB replacing mock stores.
+1. **Completed since 2026-11-20:**
+   - **Phase 0 (`rag/query_transform.py`, `rag/guardrails.py`, `rag/retriever.py`):** Multi-query/decompose/HyDE/auto expansion, zero-LLM guardrails, explicit rerank `WARNING` fallback, Lost-in-the-Middle reordering (`docs/rag-phase0-architecture.md`).
+   - **Phase 1 (`rag/multimodal.py`, `rag/ingest.py`):** PyMuPDF Markdown tables, RapidOCR scanned fallback, SHA-256-cached VLM captions (`docs/rag-phase1-multimodal-guide.md`).
+   - **Phase 2 (`rag/graph_extract.py`, `rag/graph_store.py`):** Local NetworkX + JSON GraphRAG wired into RRF before the `0.038` rerank cutoff (`docs/rag-phase2-graphrag-guide.md`).
+   - **4-Specialist Multi-Agent Graph (`booking_tools.py`, `it_tools.py`, `ticket_tools.py`, `agents.py`, `agentic_graph.py`, `ui_server.py`):** Booking CRUD with future-time & status guards, Ticket status transition & email guards, strict roadmap IT Support (`tavily_web_search` only with missing-key/API fallback), FAQ (`search_policies` only), `To*Assistant` + `CompleteOrEscalate` + D11 stack-aware re-entry (`docs/multi-agent-architecture.md`).
+2. **Remaining Roadmap Deliverables:**
+   - **HITL confirmation** (`interrupt_before` / confirmation flow on mutating Ticket & Booking tools).
+   - **FAISS response cache** (`0.85` threshold, 24h TTL) & **`SqliteSaver`** (`checkpoints.db`).
+   - **MCP Server** *(deferred)*: wrap FPT policy, ticket, and booking tools with `FastMCP` when requested.

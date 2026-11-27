@@ -16,17 +16,39 @@ Business failures ("unknown ticket id") are also observations, not
 exceptions - the model reads them and can tell the user.
 """
 
+import re
 import uuid
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from langchain_core.tools import tool
+from pydantic import BaseModel, Field, field_validator
 
 # ----------------------------------------------------------------------
 # The contracts (schema = what the model must fill)
 # ----------------------------------------------------------------------
 
 TicketStatus = Literal["Pending", "InProgress", "Resolved", "Canceled"]
+
+ALLOWED_TICKET_TRANSITIONS: dict[TicketStatus, set[TicketStatus]] = {
+    "Pending": {"InProgress", "Canceled"},
+    "InProgress": {"Resolved", "Canceled"},
+    "Resolved": set(),
+    "Canceled": set(),
+}
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _validate_optional_email(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _EMAIL_RE.match(cleaned):
+        raise ValueError("email must be a valid email address (e.g. name@fpt.com)")
+    return cleaned
 
 
 class CreateTicket(BaseModel):
@@ -37,6 +59,11 @@ class CreateTicket(BaseModel):
     customer_name: str = Field(description="Customer's full name")
     customer_phone: str = Field(description="Customer's phone number")
     email: Optional[str] = Field(None, description="Customer email; auto-filled from context when known")
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_email(value)
 
 
 class TrackTicket(BaseModel):
@@ -55,6 +82,11 @@ class UpdateTicket(BaseModel):
     customer_phone: Optional[str] = None
     email: Optional[str] = None
     status: Optional[TicketStatus] = None
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_email(value)
 
 
 class CancelTicket(BaseModel):
@@ -102,9 +134,6 @@ def _format(record: dict) -> str:
 # The four tools (phone-book listings = docstrings)
 # ----------------------------------------------------------------------
 
-from langchain_core.tools import tool
-
-
 @tool
 def create_ticket(ticket: CreateTicket) -> str:
     """Open a new FPT support ticket. Use when a customer reports an issue
@@ -132,6 +161,17 @@ def update_ticket(update: UpdateTicket) -> str:
     if record is None:
         return f"TOOL ERROR: no ticket with id '{update.ticket_id}'. " \
                "Check the id with the customer."
+
+    current_status: TicketStatus = record["status"]
+    if update.status is not None and update.status != current_status:
+        allowed = ALLOWED_TICKET_TRANSITIONS.get(current_status, set())
+        if update.status not in allowed:
+            allowed_str = ", ".join(sorted(allowed)) or "none"
+            return (
+                f"TOOL ERROR: invalid ticket status transition {current_status} -> {update.status} "
+                f"for ticket {update.ticket_id} (allowed next: {allowed_str})."
+            )
+
     changed = []
     for field in ("content", "description", "customer_name",
                   "customer_phone", "email", "status"):
@@ -151,6 +191,12 @@ def cancel_ticket(cancel: CancelTicket) -> str:
     if record is None:
         return f"TOOL ERROR: no ticket with id '{cancel.ticket_id}'. " \
                "Check the id with the customer."
+    current_status: TicketStatus = record["status"]
+    if "Canceled" not in ALLOWED_TICKET_TRANSITIONS.get(current_status, set()):
+        return (
+            f"TOOL ERROR: ticket {cancel.ticket_id} is already {current_status} "
+            "and cannot be canceled."
+        )
     record["status"] = "Canceled"
     return f"Ticket {cancel.ticket_id} canceled.\n{_format(record)}"
 

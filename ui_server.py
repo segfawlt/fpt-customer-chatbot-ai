@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import time
 import uuid
@@ -16,15 +17,17 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from agentic_graph import ask_multi_agent, build_agentic_graph
 from config import PROJECT_ROOT, has_api_key
-from faq_agent import ask_faq, build_faq_agent
+from faq_agent import ask_faq, build_faq_agent  # noqa: F401 - kept for backward compatibility
 from rag.eval_runner import ensure_ingested
 
 UI_DIR = PROJECT_ROOT.parent / "roadmap-docs" / "chat-platform"
 
-# One stateful FAQ agent shared by the local UI server; thread_id isolates conversations.
+# One stateful multi-agent graph shared by the local UI server; thread_id isolates conversations.
 # Built lazily so `import ui_server` succeeds without OPENAI_API_KEY.
 FAQ_AGENT = None
+MULTI_AGENT = None
 
 
 def get_faq_agent():
@@ -32,8 +35,16 @@ def get_faq_agent():
     if FAQ_AGENT is None:
         FAQ_AGENT = build_faq_agent(checkpointer=InMemorySaver())
     return FAQ_AGENT
+
+
+def get_multi_agent():
+    global MULTI_AGENT
+    if MULTI_AGENT is None:
+        MULTI_AGENT = build_agentic_graph(checkpointer=InMemorySaver())
+    return MULTI_AGENT
 CONVERSATIONS: dict[str, dict] = {}
 USERS: dict[str, str] = {}
+SESSIONS: dict[str, dict] = {}
 
 
 def _default_name(email: str) -> str:
@@ -41,11 +52,33 @@ def _default_name(email: str) -> str:
     return local.replace(".", " ").replace("_", " ").title() or "Employee"
 
 
-async def _ask_with_retry(message: str, thread_id: str) -> str:
-    """Run ask_faq in a worker thread with one backoff retry on transient 429 limits."""
+def _resolve_session(request: Request) -> tuple[str, str]:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        session = SESSIONS.get(token)
+        if session:
+            return session["user_id"], session["email"]
+    return "u-42", "employee@fpt.com"
+
+
+async def _ask_with_retry(
+    message: str,
+    thread_id: str,
+    user_id: str = "u-42",
+    email: str = "employee@fpt.com",
+) -> str:
+    """Run ask_multi_agent in a worker thread with one backoff retry on transient 429 limits."""
     for attempt in range(2):
         try:
-            res = await asyncio.to_thread(ask_faq, message, get_faq_agent(), thread_id)
+            res = await asyncio.to_thread(
+                ask_multi_agent,
+                message,
+                app=get_multi_agent(),
+                thread_id=thread_id,
+                user_id=user_id,
+                email=email,
+            )
             return res["answer"] or "No answer was generated."
         except Exception as exc:  # noqa: BLE001 - surface error cleanly in UI
             err_text = f"{type(exc).__name__}: {exc}"
@@ -73,8 +106,10 @@ async def login(request: Request) -> JSONResponse:
         return JSONResponse({"detail": "Email and password are required."}, status_code=400)
 
     full_name = USERS.get(email) or _default_name(email)
+    token = f"fpt-dev-{uuid.uuid4().hex[:12]}"
+    SESSIONS[token] = {"email": email, "user_id": email, "full_name": full_name}
     return JSONResponse({
-        "access_token": f"fpt-dev-{uuid.uuid4().hex[:12]}",
+        "access_token": token,
         "token_type": "bearer",
         "full_name": full_name,
     })
@@ -150,9 +185,11 @@ async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
         "ts": int(time.time() * 1000),
     })
 
+    user_id, user_email = _resolve_session(request)
+
     async def event_stream():
         yield f"data: {json.dumps({'conversation_id': conv_id, 'content': ''})}\n\n"
-        answer = await _ask_with_retry(message, conv_id)
+        answer = await _ask_with_retry(message, conv_id, user_id=user_id, email=user_email)
         CONVERSATIONS[conv_id]["messages"].append({
             "role": "assistant",
             "content": answer,
@@ -179,6 +216,13 @@ async def lifespan(_app: Starlette):
     yield
 
 
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
 def create_app() -> Starlette:
     if not UI_DIR.exists():
         raise FileNotFoundError(f"chat-platform UI directory not found: {UI_DIR}")
@@ -189,7 +233,7 @@ def create_app() -> Starlette:
         Route("/backend-api/conversation/{conv_id}", get_conversation, methods=["GET"]),
         Route("/backend-api/conversation/{conv_id}", delete_conversation, methods=["DELETE"]),
         Route("/backend-api/f/conversation", chat_stream, methods=["POST"]),
-        Mount("/", StaticFiles(directory=str(UI_DIR), html=True), name="ui"),
+        Mount("/", _NoCacheStaticFiles(directory=str(UI_DIR), html=True), name="ui"),
     ]
     return Starlette(routes=routes, lifespan=lifespan)
 
@@ -198,9 +242,11 @@ app = create_app()
 
 
 def run_ui_server(host: str = "127.0.0.1", port: int = 4180) -> None:
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.WARNING, format="%(levelname)s [%(name)s] %(message)s")
     if not has_api_key():
         raise SystemExit("No OPENAI_API_KEY found. Copy env.example to .env, set it, rerun.")
-    print(f"FPT AI Assistant UI + Live FAQ Agent running at http://{host}:{port}")
+    print(f"FPT Multi-Agent AI Assistant UI running at http://{host}:{port}")
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 

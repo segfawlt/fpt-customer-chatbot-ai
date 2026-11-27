@@ -2,7 +2,7 @@
 
 Modes:
   python main.py               interactive chat with the FULL multi-agent
-                               system (Primary <-> Ticket agent, live inspector)
+                               system (Primary <-> FAQ/IT/Ticket/Booking)
   python main.py --basic       interactive chat with the A01 keyword chatbot
   python main.py --demo        A01 scripted demo: routing paths + memory proof
   python main.py --research    A02 ReAct demo: multi-expert loop + seatbelt proof
@@ -14,6 +14,7 @@ Every interactive mode needs OPENAI_API_KEY, or FAKE_LLM=1 for keyless
 scripted behavior.
 """
 
+import logging
 import sys
 
 from langchain_core.messages import HumanMessage
@@ -254,7 +255,7 @@ def chat_multi() -> None:
     config = {"configurable": {"thread_id": LIVE_THREAD}}
     stack: list = []
     print(f"FPT multi-agent chat - thread {LIVE_THREAD!r}, Ctrl-C to exit")
-    print("(Primary Assistant routes you; the Ticket agent opens tickets.)\n")
+    print("(Primary Assistant routes to FAQ, IT Support, Ticket, and Booking specialists.)\n")
     first = True
     while True:
         try:
@@ -286,6 +287,8 @@ def run_faq_turn(app, question: str, config: dict) -> None:
 
 def chat_faq(initial_question: str | None = None) -> None:
     """Goal 1c: Standalone FAQ agent CLI (single-shot if question passed, else REPL)."""
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.WARNING, format="%(levelname)s [%(name)s] %(message)s")
     from langgraph.checkpoint.memory import InMemorySaver
 
     from faq_agent import build_faq_agent

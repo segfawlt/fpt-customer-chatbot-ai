@@ -1,87 +1,139 @@
-"""Assignment 03 - Task 5: agent nodes, handoffs, fallback execution, routing.
+"""Multi-agent specialist nodes, routing schemas, context-safe tool fallback, and FAKE scripts.
 
-The two-loop structure (harness mental model):
-  OUTER loop  = baton-passing: Primary Assistant transfers via routing tools
-                (entry node pushes the stack); specialists return via
-                CompleteOrEscalate (pop_dialog_state pops the stack).
-  INNER loop  = each specialist is its own mini ReAct machine: LLM node ->
-                tool_node_with_fallback -> LLM node ... until it answers or
-                escalates.
+Preserves the roadmap two-loop hierarchy:
+  OUTER loop  = Primary Assistant routes via To*Assistant schemas -> create_entry_node
+                (pushes dialog_state) -> specialist -> CompleteOrEscalate -> pop_dialog_state.
+  INNER loop  = each specialist runs its own ReAct loop through make_tool_node_with_fallback.
 
-This file holds everything EXCEPT the wiring (agentic_graph.py is the map).
-
-Defense layers here (D8):
-  - tool_node_with_fallback: EVERY tool result - success, business error, or
-    exception - becomes a ToolMessage observation. Layer 2 made explicit.
-  - inject_user_context runs inside it: context fields are filled by code,
-    never trusted to the model.
+Strict roadmap tool isolation:
+  - Ticket Agent  -> TICKET_TOOLS
+  - Booking Agent -> BOOKING_TOOLS
+  - IT Agent      -> IT_TOOLS (TavilySearch only, no internal RAG)
+  - FAQ Agent     -> [search_policies] (internal RAG only, no web search)
 """
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from pydantic import BaseModel, Field
 
-from agentic import AgentName, CompleteOrEscalate, inject_user_context, pop_dialog_state  # noqa: F401 (pop re-exported for graph)
+from agentic import AgentName, CompleteOrEscalate, inject_user_context, pop_dialog_state  # noqa: F401
+from booking_tools import BOOKING_TOOLS  # noqa: F401
 from config import FAKE_LLM, get_llm
-from ticket_tools import TICKET_TOOLS
+from faq_agent import FAQ_PROMPT
+from it_tools import IT_TOOLS  # noqa: F401
+from rag.retriever import search_policies  # noqa: F401
+from ticket_tools import TICKET_TOOLS  # noqa: F401
+
 
 # ----------------------------------------------------------------------
-# Routing tools (Task 5 item 1) - schema-only baton-passes, never executed.
-# Only the ones whose specialists are WIRED get bound to the Primary
-# Assistant; Booking/IT schemas wait for Tasks 3-4 to give them targets.
+# Routing tools - schema-only baton-passes intercepted by route_primary.
 # ----------------------------------------------------------------------
 
 class ToTicketAssistant(BaseModel):
     """Transfer the conversation to the Ticket Support Agent. Use when the
-    customer reports an issue that needs a support ticket."""
+    customer reports an issue that needs a support ticket, or wants to track,
+    update, or cancel a support ticket."""
 
     request: str = Field(description="One line: what the customer needs")
 
 
 class ToBookingAssistant(BaseModel):
-    """Transfer to the Booking Agent. (Specialist not wired yet - Task 3.)"""
+    """Transfer the conversation to the Booking Agent. Use when the customer
+    wants to book, track, update, or cancel a meeting room or appointment."""
 
     request: str = Field(description="One line: what the customer needs")
 
 
 class ToITAssistant(BaseModel):
-    """Transfer to the IT Support Agent. (Specialist not wired yet - Task 4.)"""
+    """Transfer the conversation to the IT Support Agent. Use for general
+    technical troubleshooting, software/OS/container/library errors, or
+    debugging that requires web search rather than internal FPT company docs."""
 
     request: str = Field(description="One line: what the customer needs")
 
 
-# Bound by the Primary Assistant - grows as specialists come online.
-PRIMARY_ROUTES = [ToTicketAssistant]
+class ToFAQAssistant(BaseModel):
+    """Transfer the conversation to the FAQ Policy Agent. Use for questions
+    about internal FPT HR policies, IT security rules (like VPN-403 or AUTH-423),
+    working hours, WFH, expenses, or FPT reports and case studies."""
+
+    request: str = Field(description="One line: what the customer needs")
+
+
+PRIMARY_ROUTES = [
+    ToTicketAssistant,
+    ToBookingAssistant,
+    ToITAssistant,
+    ToFAQAssistant,
+]
 
 
 # ----------------------------------------------------------------------
-# The two personas (control points - plain text, edit and predict)
+# Personas
 # ----------------------------------------------------------------------
 
 PRIMARY_PROMPT = (
-    "You are the Primary Assistant of FPT customer service. You greet and "
-    "route: transfer to a specialist with the routing tools when the request "
-    "matches one. When a specialist hands the conversation back, summarize "
-    "what was done and assist the user further. For simple questions you can "
-    "answer directly without transferring."
+    "You are the Primary Assistant of FPT customer service. Greet users briefly "
+    "and route requests to the right specialist tool immediately:\n"
+    "- Use `ToFAQAssistant` for internal FPT company policies, HR/WFH/leave/expense "
+    "rules, internal security codes (VPN-403, AUTH-423), or FPT case studies/reports.\n"
+    "- Use `ToITAssistant` for external/general technical troubleshooting and "
+    "debugging that needs web search.\n"
+    "- Use `ToTicketAssistant` to create, track, update, or cancel support tickets.\n"
+    "- Use `ToBookingAssistant` to book, track, update, or cancel meeting rooms.\n"
+    "When a specialist hands control back, summarize the outcome concisely and ask "
+    "if the user needs anything else. Answer simple greetings directly."
 )
 
 TICKET_PROMPT = (
-    "You are the Ticket Support Agent of FPT customer service. You create, "
-    "track, update, and cancel support tickets using your tools. Before "
+    "You are the Ticket Support Agent of FPT customer service. You handle ONLY "
+    "support tickets (create, track, update, cancel) using your tools. Before "
     "creating a ticket you need: content, customer_name, customer_phone - "
-    "ask the customer for anything missing. When the request is fully "
-    "handled, or is not about tickets, call CompleteOrEscalate to return "
-    "control to the Primary Assistant."
+    "ask the customer for anything missing. Status transitions follow "
+    "Pending -> InProgress -> Resolved (or Canceled).\n"
+    "Strict Scope Rule: NEVER answer general technical troubleshooting (Docker, "
+    "Linux, OS, software errors, web searches), FPT company policy questions, or "
+    "room bookings from memory. Whenever a request is outside ticket management, "
+    "immediately call `CompleteOrEscalate` with no explanatory text so the Primary "
+    "Assistant can route it to the right specialist."
+)
+
+BOOKING_PROMPT = (
+    "You are the Booking Specialist Agent of FPT customer service. You handle ONLY "
+    "meeting room bookings (schedule, track, update, cancel) using your tools. "
+    "Before calling `book_room`, collect: reason, future ISO-8601 time (e.g. "
+    "2027-01-15T10:00:00), customer_name, and customer_phone - ask the user for "
+    "anything missing. Status transitions follow Scheduled -> Finished (or Canceled).\n"
+    "Strict Scope Rule: NEVER handle support tickets, FPT company policies, or "
+    "technical troubleshooting. Whenever a request is outside room bookings, "
+    "immediately call `CompleteOrEscalate` with no explanatory text so the Primary "
+    "Assistant can route it."
+)
+
+IT_PROMPT = (
+    "You are the IT Support Agent of FPT customer service. You handle ONLY "
+    "external/general technical troubleshooting and debugging.\n"
+    "Strict Tool Rule: Always call `tavily_web_search` FIRST for every technical "
+    "troubleshooting question — NEVER answer technical errors from memory without "
+    "calling `tavily_web_search`. Cite returned source URLs when available. If "
+    "`tavily_web_search` returns a TOOL ERROR (such as a missing API key), explain "
+    "clearly that live web search is unavailable without inventing URLs.\n"
+    "Strict Scope Rule: NEVER answer internal FPT company policies, support "
+    "tickets, or room bookings. Whenever a request is outside technical "
+    "troubleshooting, immediately call `CompleteOrEscalate` with no explanatory text."
+)
+
+FAQ_SPECIALIST_PROMPT = (
+    f"{FAQ_PROMPT}\n\n"
+    "Handoff Rules:\n"
+    "- Answer ONLY internal FPT policy and document questions using `search_policies`.\n"
+    "- NEVER answer support tickets, room bookings, or external technical troubleshooting. "
+    "Whenever a request moves off FPT policies, immediately call `CompleteOrEscalate` "
+    "with no explanatory text so the Primary Assistant can route it."
 )
 
 
 def make_llm_node(system_prompt: str, tools: list, fake_state_fn):
-    """Factory for every specialist/primary LLM node (THINK workers).
-
-    One body, many agents: the persona and the tool list are the only
-    differences. fake_state_fn is the deterministic offline behavior used
-    when FAKE_LLM=1 (keyless verification, D1 convention).
-    """
+    """Factory for every specialist/primary LLM node."""
     def node(state):
         if FAKE_LLM:
             return fake_state_fn(state)
@@ -91,13 +143,8 @@ def make_llm_node(system_prompt: str, tools: list, fake_state_fn):
     return node
 
 
-# ----------------------------------------------------------------------
-# Entry node factory (Task 5 item 2) - the baton-pass in code.
-# Answers the dangling transfer tool_call (that handoff note is the FIRST
-# thing the specialist LLM reads) and pushes the agent onto the stack.
-# ----------------------------------------------------------------------
-
 def create_entry_node(assistant_name: str, agent_name: AgentName):
+    """Answer the dangling transfer tool_call and push agent_name onto dialog_state."""
     def entry_node(state):
         tool_call_id = state["messages"][-1].tool_calls[0]["id"]
         return {
@@ -108,18 +155,13 @@ def create_entry_node(assistant_name: str, agent_name: AgentName):
                 ),
                 tool_call_id=tool_call_id,
             )],
-            "dialog_state": agent_name,   # push: the reducer handles it
+            "dialog_state": agent_name,
         }
     return entry_node
 
 
-# ----------------------------------------------------------------------
-# tool_node_with_fallback (Task 5 item 4) - the OBSERVE executor, ours:
-# success, business error, or exception ALL become ToolMessage observations,
-# and context injection runs before every call.
-# ----------------------------------------------------------------------
-
 def make_tool_node_with_fallback(tools: list):
+    """Execute specialist tools with context injection and error-as-observation."""
     tool_map = {t.name: t for t in tools}
 
     def tool_node(state):
@@ -136,7 +178,11 @@ def make_tool_node_with_fallback(tools: list):
                     ))
                     continue
                 args = inject_user_context(call.get("args", {}), state)
-                result = fn.invoke(args)   # Pydantic validation raises here (layer 1)
+                schema = getattr(fn, "args_schema", None)
+                allowed_keys = getattr(schema, "model_fields", None)
+                if allowed_keys is not None:
+                    args = {k: v for k, v in args.items() if k in allowed_keys}
+                result = fn.invoke(args)
                 results.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
             except Exception as exc:  # noqa: BLE001 - report, don't crash the graph
                 results.append(ToolMessage(
@@ -149,51 +195,80 @@ def make_tool_node_with_fallback(tools: list):
 
 
 # ----------------------------------------------------------------------
-# Routing (traffic lights). Primary routes on transfer calls; specialists
-# route on CompleteOrEscalate vs real tool calls vs a plain answer.
+# Routing functions
 # ----------------------------------------------------------------------
+
+_PRIMARY_TARGET_MAP = {
+    "ToTicketAssistant": "entry_ticket",
+    "ToBookingAssistant": "entry_booking",
+    "ToITAssistant": "entry_it",
+    "ToFAQAssistant": "entry_faq",
+}
+
 
 def route_primary(state) -> str:
     last = state["messages"][-1]
     calls = getattr(last, "tool_calls", None)
-    if calls and calls[0]["name"] == "ToTicketAssistant":
-        return "entry_ticket"
-    return "end"   # the Primary answered directly (or nothing to route)
-
-
-def route_ticket_agent(state) -> str:
-    last = state["messages"][-1]
-    calls = getattr(last, "tool_calls", None)
     if calls:
-        names = [c["name"] for c in calls]
-        if "CompleteOrEscalate" in names:
-            return "pop_dialog"
-        return "ticket_tools"
+        target = _PRIMARY_TARGET_MAP.get(calls[0]["name"])
+        if target:
+            return target
     return "end"
 
 
+def make_specialist_router(tool_node_name: str):
+    def router(state) -> str:
+        last = state["messages"][-1]
+        calls = getattr(last, "tool_calls", None)
+        if calls:
+            names = [c["name"] for c in calls]
+            if "CompleteOrEscalate" in names:
+                return "pop_dialog"
+            return tool_node_name
+        return "end"
+    return router
+
+
+route_ticket_agent = make_specialist_router("ticket_tools")
+route_booking_agent = make_specialist_router("booking_tools")
+route_it_agent = make_specialist_router("it_tools")
+route_faq_agent = make_specialist_router("faq_tools")
+
+
 # ----------------------------------------------------------------------
-# FAKE mode (FAKE_LLM=1): deterministic script for keyless verification.
-# transfer -> create ticket -> escalate -> back to primary -> summarize.
+# FAKE mode (FAKE_LLM=1): deterministic scripts for offline tests.
 # ----------------------------------------------------------------------
+
+def _last_human_text(state) -> str:
+    for msg in reversed(state.get("messages", [])):
+        if isinstance(msg, HumanMessage):
+            return str(msg.content).lower()
+    return ""
+
 
 def fake_primary(state):
     last = state["messages"][-1]
-    # Just got the baton back? Summarize instead of transferring again,
-    # otherwise the scripted fake would loop forever (real models stop
-    # because they recognize the completed work; the fake needs this check).
     if isinstance(last, ToolMessage) and str(last.content).startswith("Resuming"):
         return {"messages": [AIMessage(
-            content="(fake) Primary here: your ticket was created - support will follow up."
+            content="(fake) Primary here: specialist task completed - let me know if you need more help."
         )]}
     if not state.get("dialog_state"):
+        q = _last_human_text(state)
+        if any(tok in q for tok in ("book", "room", "meeting", "schedule")):
+            route_name, content = "ToBookingAssistant", "(fake) Transferring to Booking Agent."
+        elif any(tok in q for tok in ("docker", "nginx", "kubernetes", "troubleshoot", "tavily", "python error", "502", "404")):
+            route_name, content = "ToITAssistant", "(fake) Transferring to IT Support Agent."
+        elif any(tok in q for tok in ("policy", "wfh", "leave", "handbook", "japan", "vpn-403", "hr-01", "hr-02")):
+            route_name, content = "ToFAQAssistant", "(fake) Transferring to FAQ Policy Agent."
+        else:
+            route_name, content = "ToTicketAssistant", "(fake) This needs ticket support - transferring."
         return {"messages": [AIMessage(
-            content="(fake) This needs ticket support - transferring.",
-            tool_calls=[{"name": "ToTicketAssistant", "args": {},
+            content=content,
+            tool_calls=[{"name": route_name, "args": {"request": q or "assist user"},
                          "id": "fake_t1", "type": "tool_call"}],
         )]}
     return {"messages": [AIMessage(
-        content="(fake) Primary here: your ticket was created - support will follow up."
+        content="(fake) Primary here: ready to help."
     )]}
 
 
@@ -209,7 +284,6 @@ def fake_ticket_agent(state):
                          "id": "fake_t2", "type": "tool_call"}],
         )]}
     if isinstance(last, HumanMessage):
-        # follow-up turn: the customer provided the missing details
         return {"messages": [AIMessage(
             content="(fake) Got it - creating the ticket now.",
             tool_calls=[{"name": "create_ticket",
@@ -223,4 +297,58 @@ def fake_ticket_agent(state):
         tool_calls=[{"name": "CompleteOrEscalate",
                      "args": {"reason": "ticket created"},
                      "id": "fake_t3", "type": "tool_call"}],
+    )]}
+
+
+def fake_booking_agent(state):
+    last = state["messages"][-1]
+    if isinstance(last, ToolMessage) and str(last.content).startswith("The assistant is now"):
+        return {"messages": [AIMessage(
+            content="(fake) Booking the meeting room now.",
+            tool_calls=[{"name": "book_room",
+                         "args": {"booking": {"reason": "Sprint Planning",
+                                              "time": "2099-01-15T10:00:00",
+                                              "customer_name": "Dom",
+                                              "customer_phone": "0901"}},
+                         "id": "fake_b1", "type": "tool_call"}],
+        )]}
+    return {"messages": [AIMessage(
+        content="(fake) Booking handled - handing back.",
+        tool_calls=[{"name": "CompleteOrEscalate",
+                     "args": {"reason": "booking scheduled"},
+                     "id": "fake_b2", "type": "tool_call"}],
+    )]}
+
+
+def fake_it_agent(state):
+    last = state["messages"][-1]
+    if isinstance(last, ToolMessage) and str(last.content).startswith("The assistant is now"):
+        return {"messages": [AIMessage(
+            content="(fake) Searching the web for troubleshooting steps.",
+            tool_calls=[{"name": "tavily_web_search",
+                         "args": {"query": _last_human_text(state) or "docker error troubleshooting"},
+                         "id": "fake_i1", "type": "tool_call"}],
+        )]}
+    return {"messages": [AIMessage(
+        content="(fake) IT guidance ready - handing back.",
+        tool_calls=[{"name": "CompleteOrEscalate",
+                     "args": {"reason": "troubleshooting provided"},
+                     "id": "fake_i2", "type": "tool_call"}],
+    )]}
+
+
+def fake_faq_agent(state):
+    last = state["messages"][-1]
+    if isinstance(last, ToolMessage) and str(last.content).startswith("The assistant is now"):
+        return {"messages": [AIMessage(
+            content="(fake) Searching FPT policy documents.",
+            tool_calls=[{"name": "search_policies",
+                         "args": {"query": _last_human_text(state) or "annual leave WFH policy"},
+                         "id": "fake_f1", "type": "tool_call"}],
+        )]}
+    return {"messages": [AIMessage(
+        content="(fake) Policy answer ready - handing back.",
+        tool_calls=[{"name": "CompleteOrEscalate",
+                     "args": {"reason": "policy answered"},
+                     "id": "fake_f2", "type": "tool_call"}],
     )]}

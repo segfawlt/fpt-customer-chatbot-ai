@@ -13,17 +13,18 @@ import ui_server
 
 @pytest.fixture()
 def client(monkeypatch):
-    """HTTP-only client: the FAQ agent and Chroma ingestion are stubbed out,
+    """HTTP-only client: the multi-agent graph and Chroma ingestion are stubbed out,
     so the lifespan hook and the SSE endpoint run without any API key."""
-    monkeypatch.setattr(ui_server, "FAQ_AGENT", object())
+    monkeypatch.setattr(ui_server, "MULTI_AGENT", object())
     monkeypatch.setattr(
         ui_server,
-        "ask_faq",
-        lambda message, agent, thread_id: {"answer": f"(offline) echo: {message}"},
+        "ask_multi_agent",
+        lambda message, app=None, thread_id="", **_kwargs: {"answer": f"(offline) echo: {message}"},
     )
     monkeypatch.setattr(ui_server, "ensure_ingested", lambda: None)
     ui_server.CONVERSATIONS.clear()
     ui_server.USERS.clear()
+    ui_server.SESSIONS.clear()
     with TestClient(ui_server.app) as test_client:
         yield test_client
 
@@ -103,3 +104,26 @@ def test_conversation_crud_and_sse_done(client):
 
     assert client.delete(f"/backend-api/conversation/{conv_id}").json() == {"ok": True}
     assert client.get(f"/backend-api/conversation/{conv_id}").status_code == 404
+
+
+def test_chat_stream_passes_logged_in_user_email_via_bearer_token(client, monkeypatch):
+    captured = {}
+
+    def capture_ask(message, app=None, thread_id="", **kwargs):
+        captured.update({"message": message, "thread_id": thread_id, **kwargs})
+        return {"answer": f"(offline) echo: {message}"}
+
+    monkeypatch.setattr(ui_server, "ask_multi_agent", capture_ask)
+    login_res = client.post(
+        "/backend-api/auth/login", data={"username": "an@fpt.com", "password": "secret"}
+    )
+    token = login_res.json()["access_token"]
+
+    res = client.post(
+        "/backend-api/f/conversation",
+        json={"message": "Book a room"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert res.status_code == 200
+    assert captured["email"] == "an@fpt.com"
+    assert captured["user_id"] == "an@fpt.com"
