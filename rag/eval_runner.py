@@ -1,6 +1,7 @@
 """Golden RAG evaluation & automated live FAQ agent assertions."""
 
 import json
+import logging
 import re
 import sys
 import time
@@ -9,6 +10,7 @@ from pathlib import Path
 from config import CHROMA_DIR, DATA_DIR, PROJECT_ROOT, get_embeddings, has_api_key
 from faq_agent import ask_faq
 from rag.ingest import _open_chroma, build_vector_store
+from rag.query_transform import TransformMode
 from rag.retriever import PolicyRetriever
 
 _REFUSAL_MARKERS = (
@@ -99,9 +101,12 @@ def ensure_ingested() -> None:
         build_vector_store(data_dir=DATA_DIR, persist_dir=CHROMA_DIR, reset=True)
 
 
-def run_retrieval_eval(eval_path: Path) -> bool:
+def run_retrieval_eval(
+    eval_path: Path,
+    transform_mode: TransformMode = "multi_query",
+) -> bool:
     cases = json.loads(eval_path.read_text(encoding="utf-8"))
-    retriever = PolicyRetriever()
+    retriever = PolicyRetriever(transform_mode=transform_mode)
 
     in_scope_total = 0
     in_scope_hits = 0
@@ -110,8 +115,12 @@ def run_retrieval_eval(eval_path: Path) -> bool:
     in_scores: list[float] = []
     oos_scores: list[float] = []
 
-    print("=== Golden Retrieval Evaluation (Hybrid MMR + BM25 + RRF + Rerank) ===")
-    for case in cases:
+    print(
+        f"=== Golden Retrieval Evaluation (Hybrid MMR + BM25 + RRF + Rerank, transform={transform_mode}) ==="
+    )
+    for idx, case in enumerate(cases):
+        if idx > 0 and transform_mode != "none":
+            time.sleep(0.5)
         docs = retriever.retrieve(case["query"], top_n=4)
         top_score = float(docs[0].metadata.get("rerank_score", 0.0)) if docs else 0.0
         rank_method = docs[0].metadata.get("rank_method", "none") if docs else "none"
@@ -193,16 +202,38 @@ def run_agent_smoke() -> bool:
     return passed == total
 
 
+_VALID_MODES: tuple[TransformMode, ...] = ("none", "multi_query", "decompose", "hyde", "auto")
+
+
+def _parse_transform_mode(argv: list[str]) -> TransformMode:
+    if "--transform-mode" not in argv:
+        return "multi_query"
+    idx = argv.index("--transform-mode")
+    if idx + 1 >= len(argv):
+        raise SystemExit(f"--transform-mode requires one of: {', '.join(_VALID_MODES)}")
+    val = argv[idx + 1]
+    if val not in _VALID_MODES:
+        raise SystemExit(f"Invalid --transform-mode {val!r}; choose from {', '.join(_VALID_MODES)}")
+    return val  # type: ignore[return-value]
+
+
 if __name__ == "__main__":
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.WARNING, format="%(levelname)s [%(name)s] %(message)s")
     if not has_api_key():
         raise SystemExit("OPENAI_API_KEY is required to run eval_runner.")
     ensure_ingested()
     retrieval_only = "--retrieval-only" in sys.argv
     agent_only = "--agent-only" in sys.argv
+    transform_mode = _parse_transform_mode(sys.argv[1:])
     run_retrieval = not agent_only
     run_agent = not retrieval_only
 
-    retrieval_ok = run_retrieval_eval(PROJECT_ROOT / "tests" / "rag_eval.json") if run_retrieval else True
+    retrieval_ok = (
+        run_retrieval_eval(PROJECT_ROOT / "tests" / "rag_eval.json", transform_mode=transform_mode)
+        if run_retrieval
+        else True
+    )
     if run_retrieval and run_agent:
         time.sleep(3.0)
     agent_ok = run_agent_smoke() if run_agent else True

@@ -10,3 +10,6 @@ data/*.pdf
 .langgraph_api/
 storage/
 .pytest_cache/
+# local study & implementation guides (keep versioned docs/learnings/ tracked)
+docs/*
+!docs/learnings/

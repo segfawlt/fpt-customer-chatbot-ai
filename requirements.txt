@@ -1,11 +1,11 @@
-# Base plumbing + Goal 1 RAG & standalone FAQ Agent dependencies.
+# Base plumbing + Goal 1 RAG + Phase 1/2 Multimodal/GraphRAG + Multi-Agent dependencies.
 # Later stages append here:
-#   Goal 2: langchain-tavily
-#   Goal 4: faiss-cpu, langgraph-checkpoint-sqlite
+#   Goal 3/4: faiss-cpu, langgraph-checkpoint-sqlite
 langchain>=1.0
 langchain-openai>=1.0
 langchain-chroma>=0.2
 langchain-text-splitters>=0.3
+langchain-tavily>=0.1.0
 langgraph>=1.0
 python-dotenv>=1.0
 rank-bm25>=0.2.2
@@ -14,3 +14,7 @@ httpx>=0.27
 pytest>=8.0
 starlette>=1.0
 uvicorn>=0.40
+pymupdf>=1.24
+pillow>=10.0
+rapidocr-onnxruntime>=1.3
+networkx>=3.0
