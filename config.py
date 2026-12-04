@@ -30,7 +30,7 @@ _EOL_EMBEDDING_FALLBACKS = {
 }
 
 BASE_URL = os.getenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
-CHATBOT_MODEL = os.getenv("CHATBOT_MODEL", "openai/gpt-4o-mini")
+CHATBOT_MODEL = os.getenv("CHATBOT_MODEL", "~recursive/flint-latest:free")
 _raw_embedding_model = os.getenv("EMBEDDING_MODEL", "nvidia/nemotron-3.5-embed-1b:free")
 if _raw_embedding_model in _EOL_EMBEDDING_FALLBACKS:
     EMBEDDING_MODEL = _EOL_EMBEDDING_FALLBACKS[_raw_embedding_model]
@@ -45,6 +45,12 @@ RERANK_MODEL = os.getenv("RERANK_MODEL", "nvidia/nemotron-3.5-rerank-8b:free")
 VLM_MODEL = os.getenv("VLM_MODEL", "nvidia/nemotron-3.5-super-vl:free")
 API_KEY = os.getenv("OPENAI_API_KEY", "")
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
+DEFAULT_DATABASE_URL = "postgresql://fpt:fpt_dev_password@127.0.0.1:5432/fpt_chatbot"
+DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
+
+# Parallel harness settings: cap concurrent worker branches to respect free-tier rate limits.
+AGENT_MAX_CONCURRENCY = max(1, int(os.getenv("AGENT_MAX_CONCURRENCY", "2")))
+MULTI_AGENT_MODE = os.getenv("MULTI_AGENT_MODE", "baton").strip().lower()
 
 # Offline mode: FAKE_LLM=1 makes chatbot_node return canned replies, so the
 # whole machine (routing, memory) runs without any API key or spent tokens.

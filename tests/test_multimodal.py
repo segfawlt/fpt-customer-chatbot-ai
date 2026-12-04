@@ -49,22 +49,58 @@ def test_pdf_extracts_markdown_table_with_modality_table(tmp_path):
     doc.save(str(pdf_path))
     doc.close()
 
+    ocr_calls: list[int] = []
     extracted = extract_pdf_multimodal(
         pdf_path,
         cache_dir=tmp_path / "cache",
+        ocr_fn=lambda img: (ocr_calls.append(len(img)) or "unexpected ocr"),
         enable_vlm=False,
-        enable_ocr=False,
+        enable_ocr=True,
     )
     tables = [d for d in extracted if d.metadata.get("modality") == "table"]
+    texts = [d for d in extracted if d.metadata.get("modality") == "text"]
     assert len(tables) == 1
     assert "| Role | Meal Cap | Hotel Cap |" in tables[0].page_content
     assert "350,000 VND" in tables[0].page_content
+    assert len(texts) == 1
+    assert "FPT Software Domestic Business Travel Caps" in texts[0].page_content
+    for cell_val in ("350,000 VND", "500,000 VND", "1,500,000 VND", "2,000,000 VND"):
+        assert cell_val not in texts[0].page_content
+    assert ocr_calls == []
 
     chunks = chunk_documents(extracted, chunk_size=120, chunk_overlap=20)
     table_chunks = [c for c in chunks if c.metadata.get("modality") == "table"]
     # Table < 2x chunk_size (240 chars) stays intact as a single chunk.
     assert len(table_chunks) == 1
     assert table_chunks[0].metadata["chunk_id"] == "travel_caps.pdf:0"
+
+
+def test_pdf_table_only_page_does_not_trigger_scanned_ocr(tmp_path):
+    pdf_path = tmp_path / "table_only.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.draw_rect(pymupdf.Rect(50, 50, 320, 110))
+    page.draw_line((50, 80), (320, 80))
+    page.draw_line((185, 50), (185, 110))
+    page.insert_text((60, 70), "Code")
+    page.insert_text((195, 70), "Rule")
+    page.insert_text((60, 100), "HR-01")
+    page.insert_text((195, 100), "Annual leave")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    ocr_calls: list[int] = []
+    extracted = extract_pdf_multimodal(
+        pdf_path,
+        cache_dir=tmp_path / "cache",
+        ocr_fn=lambda img: (ocr_calls.append(len(img)) or "HR-01 Annual leave"),
+        enable_vlm=False,
+        enable_ocr=True,
+    )
+    assert len([d for d in extracted if d.metadata.get("modality") == "table"]) == 1
+    assert [d for d in extracted if d.metadata.get("modality") == "text"] == []
+    assert [d for d in extracted if d.metadata.get("modality") == "ocr"] == []
+    assert ocr_calls == []
 
 
 def test_pdf_conditional_ocr_skips_digital_and_runs_on_scanned_page(tmp_path):

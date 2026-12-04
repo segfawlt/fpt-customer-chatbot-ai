@@ -2,6 +2,7 @@
 
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -124,39 +125,45 @@ class PolicyRetriever:
         self._doc_by_id: dict[str, Document] = {}
         self._bm25: Optional[BM25Okapi] = None
         self._graph_store: Optional[KnowledgeGraphStore] = None
+        self._load_lock = threading.Lock()
+        self._loaded = False
 
     def _ensure_loaded(self) -> None:
-        if self._vector_store is not None:
+        if self._loaded:
             return
-        emb = self._embedding_fn or get_embeddings()
-        self._active_embedding_fn = emb
-        self._vector_store = Chroma(
-            collection_name=COLLECTION_NAME,
-            persist_directory=str(self.persist_dir),
-            embedding_function=emb,
-            collection_metadata={"hnsw:space": "cosine"},
-        )
-        raw = self._vector_store.get(include=["documents", "metadatas"])
-        texts = raw.get("documents") or []
-        metas = raw.get("metadatas") or [{} for _ in texts]
-        self._docs = [
-            Document(page_content=text, metadata=dict(meta or {}))
-            for text, meta in zip(texts, metas)
-        ]
-        self._doc_by_id = {
-            str(doc.metadata.get("chunk_id")): doc
-            for doc in self._docs
-            if doc.metadata.get("chunk_id")
-        }
-        if self._docs:
-            corpus_tokens = [tokenize(doc.page_content) for doc in self._docs]
-            self._bm25 = BM25Okapi(corpus_tokens)
-        if self.use_graph and self._graph_path.exists():
-            try:
-                self._graph_store = KnowledgeGraphStore.load(self._graph_path)
-            except Exception as exc:  # noqa: BLE001 - degrade gracefully if graph JSON is invalid
-                logger.warning("Failed to load GraphRAG store %s (%s); continuing without graph", self._graph_path, exc)
-                self._graph_store = None
+        with self._load_lock:
+            if self._loaded:
+                return
+            emb = self._embedding_fn or get_embeddings()
+            self._active_embedding_fn = emb
+            self._vector_store = Chroma(
+                collection_name=COLLECTION_NAME,
+                persist_directory=str(self.persist_dir),
+                embedding_function=emb,
+                collection_metadata={"hnsw:space": "cosine"},
+            )
+            raw = self._vector_store.get(include=["documents", "metadatas"])
+            texts = raw.get("documents") or []
+            metas = raw.get("metadatas") or [{} for _ in texts]
+            self._docs = [
+                Document(page_content=text, metadata=dict(meta or {}))
+                for text, meta in zip(texts, metas)
+            ]
+            self._doc_by_id = {
+                str(doc.metadata.get("chunk_id")): doc
+                for doc in self._docs
+                if doc.metadata.get("chunk_id")
+            }
+            if self._docs:
+                corpus_tokens = [tokenize(doc.page_content) for doc in self._docs]
+                self._bm25 = BM25Okapi(corpus_tokens)
+            if self.use_graph and self._graph_path.exists():
+                try:
+                    self._graph_store = KnowledgeGraphStore.load(self._graph_path)
+                except Exception as exc:  # noqa: BLE001 - degrade gracefully if graph JSON is invalid
+                    logger.warning("Failed to load GraphRAG store %s (%s); continuing without graph", self._graph_path, exc)
+                    self._graph_store = None
+            self._loaded = True
 
     def _bm25_search(self, query: str, source: Optional[str], k: int) -> list[Document]:
         if not self._bm25 or not self._docs or k <= 0:
@@ -324,19 +331,22 @@ class PolicyRetriever:
 
 
 _DEFAULT_RETRIEVER: Optional[PolicyRetriever] = None
+_RETRIEVER_LOCK = threading.Lock()
 
 
 def get_retriever() -> PolicyRetriever:
     global _DEFAULT_RETRIEVER
-    if _DEFAULT_RETRIEVER is None:
-        _DEFAULT_RETRIEVER = PolicyRetriever()
-    return _DEFAULT_RETRIEVER
+    with _RETRIEVER_LOCK:
+        if _DEFAULT_RETRIEVER is None:
+            _DEFAULT_RETRIEVER = PolicyRetriever()
+        return _DEFAULT_RETRIEVER
 
 
 def reset_retriever() -> None:
     """Clear the cached retriever so BM25 reloads from Chroma on next query."""
     global _DEFAULT_RETRIEVER
-    _DEFAULT_RETRIEVER = None
+    with _RETRIEVER_LOCK:
+        _DEFAULT_RETRIEVER = None
 
 
 @tool

@@ -32,6 +32,47 @@ def clean_extracted_text(raw: str) -> str:
     return text.strip()
 
 
+def _span_in_excluded_rects(bbox: object, exclude_rects: list[pymupdf.Rect]) -> bool:
+    if not bbox or not exclude_rects:
+        return False
+    srect = pymupdf.Rect(bbox)
+    area = srect.get_area()
+    center = pymupdf.Point((srect.x0 + srect.x1) / 2.0, (srect.y0 + srect.y1) / 2.0)
+    for rect in exclude_rects:
+        if rect.contains(center):
+            return True
+        if area > 0:
+            inter = srect & rect
+            if not inter.is_empty and (inter.get_area() / area) > 0.5:
+                return True
+    return False
+
+
+def _extract_text_excluding_rects(page: pymupdf.Page, exclude_rects: list[pymupdf.Rect]) -> str:
+    """Extract digital page text while skipping spans inside extracted table regions."""
+    if not exclude_rects:
+        return clean_extracted_text(page.get_text("text") or "")
+
+    page_dict = page.get_text("dict")
+    blocks_out: list[str] = []
+    for block in page_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        lines_out: list[str] = []
+        for line in block.get("lines", []):
+            spans_out = [
+                span.get("text", "")
+                for span in line.get("spans", [])
+                if not _span_in_excluded_rects(span.get("bbox"), exclude_rects)
+            ]
+            line_text = "".join(spans_out)
+            if line_text.strip():
+                lines_out.append(line_text)
+        if lines_out:
+            blocks_out.append("\n".join(lines_out))
+    return clean_extracted_text("\n\n".join(blocks_out))
+
+
 def format_markdown_table(rows: list[list]) -> str:
     """Convert extracted table cells into a normalized GFM Markdown table."""
     if not rows:
@@ -210,11 +251,14 @@ def extract_pdf_multimodal(
             p_num = page_idx + 1
             page = pdf[page_idx]
 
+            table_rects: list[pymupdf.Rect] = []
             try:
                 table_finder = page.find_tables()
                 for t_idx, tab in enumerate(getattr(table_finder, "tables", []) or [], start=1):
                     md_table = format_markdown_table(tab.extract() or [])
                     if md_table:
+                        if getattr(tab, "bbox", None) is not None:
+                            table_rects.append(pymupdf.Rect(tab.bbox))
                         docs.append(
                             Document(
                                 page_content=md_table,
@@ -229,19 +273,26 @@ def extract_pdf_multimodal(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Table extraction failed on %s p.%d: %s", path.name, p_num, exc)
 
-            page_text = clean_extracted_text(page.get_text("text") or "")
-            if len(page_text) >= SCANNED_PAGE_CHAR_THRESHOLD:
-                docs.append(
-                    Document(
-                        page_content=page_text,
-                        metadata={
-                            "source": path.name,
-                            "section": f"p.{p_num}",
-                            "modality": "text",
-                            "page": p_num,
-                        },
-                    )
+            full_page_text = clean_extracted_text(page.get_text("text") or "")
+            is_digital_page = len(full_page_text) >= SCANNED_PAGE_CHAR_THRESHOLD or bool(table_rects)
+            if is_digital_page:
+                page_text = (
+                    _extract_text_excluding_rects(page, table_rects)
+                    if table_rects
+                    else full_page_text
                 )
+                if page_text:
+                    docs.append(
+                        Document(
+                            page_content=page_text,
+                            metadata={
+                                "source": path.name,
+                                "section": f"p.{p_num}",
+                                "modality": "text",
+                                "page": p_num,
+                            },
+                        )
+                    )
             elif enable_ocr:
                 try:
                     png_bytes = page.get_pixmap(dpi=200).tobytes("png")

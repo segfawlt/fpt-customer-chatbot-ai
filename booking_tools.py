@@ -5,6 +5,7 @@ customer_phone, email, note, status) with future-datetime validation and
 explicit Scheduled -> Finished | Canceled state-transition guards.
 """
 
+import logging
 import re
 import uuid
 from datetime import datetime
@@ -12,6 +13,11 @@ from typing import Literal, Optional
 
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import SQLAlchemyError
+
+from db import BookingRow, TableView, get_session
+
+logger = logging.getLogger(__name__)
 
 BookingStatus = Literal["Scheduled", "Finished", "Canceled"]
 
@@ -98,7 +104,7 @@ class CancelBooking(BaseModel):
     booking_id: str = Field(description="The booking id to cancel")
 
 
-BOOKINGS: dict[str, dict] = {}
+BOOKINGS = TableView(BookingRow, "booking_id")
 
 
 def _record(booking_id: str, booking: BookRoom, status: BookingStatus) -> dict:
@@ -129,14 +135,27 @@ def _format(record: dict) -> str:
 def book_room(booking: BookRoom) -> str:
     """Book a meeting room or appointment. Requires reason, future time, customer_name, and customer_phone."""
     booking_id = uuid.uuid4().hex[:8]
-    BOOKINGS[booking_id] = _record(booking_id, booking, "Scheduled")
-    return f"Booking {booking_id} created with status Scheduled.\n{_format(BOOKINGS[booking_id])}"
+    data = _record(booking_id, booking, "Scheduled")
+    try:
+        with get_session() as db:
+            db.add(BookingRow(**data))
+            db.commit()
+    except SQLAlchemyError as exc:
+        logger.warning("Database error in book_room: %s", exc)
+        return f"TOOL ERROR: database unavailable while accessing bookings ({type(exc).__name__})."
+    return f"Booking {booking_id} created with status Scheduled.\n{_format(data)}"
 
 
 @tool
 def track_booking(track: TrackBooking) -> str:
     """Look up an FPT room booking by id and show its details."""
-    record = BOOKINGS.get(track.booking_id)
+    try:
+        with get_session() as db:
+            row = db.get(BookingRow, track.booking_id)
+            record = row.to_dict() if row is not None else None
+    except SQLAlchemyError as exc:
+        logger.warning("Database error in track_booking: %s", exc)
+        return f"TOOL ERROR: database unavailable while accessing bookings ({type(exc).__name__})."
     if record is None:
         return (
             f"TOOL ERROR: no booking with id '{track.booking_id}'. "
@@ -148,50 +167,65 @@ def track_booking(track: TrackBooking) -> str:
 @tool
 def update_booking(update: UpdateBooking) -> str:
     """Update a room booking. Only provided fields change; status transitions follow Scheduled -> Finished/Canceled."""
-    record = BOOKINGS.get(update.booking_id)
-    if record is None:
-        return (
-            f"TOOL ERROR: no booking with id '{update.booking_id}'. "
-            "Check the id with the customer."
-        )
+    try:
+        with get_session() as db:
+            row = db.get(BookingRow, update.booking_id)
+            if row is None:
+                return (
+                    f"TOOL ERROR: no booking with id '{update.booking_id}'. "
+                    "Check the id with the customer."
+                )
 
-    current_status: BookingStatus = record["status"]
-    if update.status is not None and update.status != current_status:
-        allowed = ALLOWED_BOOKING_TRANSITIONS.get(current_status, set())
-        if update.status not in allowed:
-            allowed_str = ", ".join(sorted(allowed)) or "none"
-            return (
-                f"TOOL ERROR: invalid booking status transition {current_status} -> {update.status} "
-                f"for booking {update.booking_id} (allowed next: {allowed_str})."
-            )
+            current_status: BookingStatus = row.status  # type: ignore[assignment]
+            if update.status is not None and update.status != current_status:
+                allowed = ALLOWED_BOOKING_TRANSITIONS.get(current_status, set())
+                if update.status not in allowed:
+                    allowed_str = ", ".join(sorted(allowed)) or "none"
+                    return (
+                        f"TOOL ERROR: invalid booking status transition {current_status} -> {update.status} "
+                        f"for booking {update.booking_id} (allowed next: {allowed_str})."
+                    )
 
-    changed = []
-    for field in ("reason", "time", "customer_name", "customer_phone", "email", "note", "status"):
-        value = getattr(update, field)
-        if value is not None:
-            record[field] = value.isoformat(timespec="minutes") if field == "time" else value
-            changed.append(f"{field}={record[field]!r}")
-    if not changed:
-        return f"Nothing to update on booking {update.booking_id} - no fields provided."
+            changed = []
+            for field in ("reason", "time", "customer_name", "customer_phone", "email", "note", "status"):
+                value = getattr(update, field)
+                if value is not None:
+                    normalized = value.isoformat(timespec="minutes") if field == "time" else value
+                    setattr(row, field, normalized)
+                    changed.append(f"{field}={normalized!r}")
+            if not changed:
+                return f"Nothing to update on booking {update.booking_id} - no fields provided."
+            db.commit()
+            record = row.to_dict()
+    except SQLAlchemyError as exc:
+        logger.warning("Database error in update_booking: %s", exc)
+        return f"TOOL ERROR: database unavailable while accessing bookings ({type(exc).__name__})."
     return f"Booking {update.booking_id} updated ({', '.join(changed)}).\n{_format(record)}"
 
 
 @tool
 def cancel_booking(cancel: CancelBooking) -> str:
     """Cancel a scheduled room booking by setting its status to Canceled."""
-    record = BOOKINGS.get(cancel.booking_id)
-    if record is None:
-        return (
-            f"TOOL ERROR: no booking with id '{cancel.booking_id}'. "
-            "Check the id with the customer."
-        )
-    current_status: BookingStatus = record["status"]
-    if "Canceled" not in ALLOWED_BOOKING_TRANSITIONS.get(current_status, set()):
-        return (
-            f"TOOL ERROR: booking {cancel.booking_id} is already {current_status} "
-            "and cannot be canceled."
-        )
-    record["status"] = "Canceled"
+    try:
+        with get_session() as db:
+            row = db.get(BookingRow, cancel.booking_id)
+            if row is None:
+                return (
+                    f"TOOL ERROR: no booking with id '{cancel.booking_id}'. "
+                    "Check the id with the customer."
+                )
+            current_status: BookingStatus = row.status  # type: ignore[assignment]
+            if "Canceled" not in ALLOWED_BOOKING_TRANSITIONS.get(current_status, set()):
+                return (
+                    f"TOOL ERROR: booking {cancel.booking_id} is already {current_status} "
+                    "and cannot be canceled."
+                )
+            row.status = "Canceled"
+            db.commit()
+            record = row.to_dict()
+    except SQLAlchemyError as exc:
+        logger.warning("Database error in cancel_booking: %s", exc)
+        return f"TOOL ERROR: database unavailable while accessing bookings ({type(exc).__name__})."
     return f"Booking {cancel.booking_id} canceled.\n{_format(record)}"
 
 

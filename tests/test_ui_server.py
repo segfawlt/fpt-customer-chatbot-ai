@@ -8,13 +8,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 from starlette.testclient import TestClient
 
+import db
 import ui_server
 
 
 @pytest.fixture()
-def client(monkeypatch):
-    """HTTP-only client: the multi-agent graph and Chroma ingestion are stubbed out,
-    so the lifespan hook and the SSE endpoint run without any API key."""
+def client(monkeypatch, tmp_path):
+    """HTTP-only client backed by an isolated SQLite DB; graph and ingestion are stubbed."""
+    db.configure_database(f"sqlite:///{tmp_path / 'ui_test.db'}")
     monkeypatch.setattr(ui_server, "MULTI_AGENT", object())
     monkeypatch.setattr(
         ui_server,
@@ -22,9 +23,6 @@ def client(monkeypatch):
         lambda message, app=None, thread_id="", **_kwargs: {"answer": f"(offline) echo: {message}"},
     )
     monkeypatch.setattr(ui_server, "ensure_ingested", lambda: None)
-    ui_server.CONVERSATIONS.clear()
-    ui_server.USERS.clear()
-    ui_server.SESSIONS.clear()
     with TestClient(ui_server.app) as test_client:
         yield test_client
 
@@ -127,3 +125,63 @@ def test_chat_stream_passes_logged_in_user_email_via_bearer_token(client, monkey
     assert res.status_code == 200
     assert captured["email"] == "an@fpt.com"
     assert captured["user_id"] == "an@fpt.com"
+
+
+def test_ui_state_persists_across_server_restart(tmp_path, monkeypatch):
+    db_url = f"sqlite:///{tmp_path / 'ui_restart.db'}"
+    captured = {}
+
+    def capture_ask(message, app=None, thread_id="", **kwargs):
+        captured.update({"message": message, "thread_id": thread_id, **kwargs})
+        return {"answer": f"(offline) echo: {message}"}
+
+    monkeypatch.setattr(ui_server, "ask_multi_agent", capture_ask)
+    monkeypatch.setattr(ui_server, "ensure_ingested", lambda: None)
+
+    db.configure_database(db_url)
+    monkeypatch.setattr(ui_server, "MULTI_AGENT", object())
+    with TestClient(ui_server.app) as first_client:
+        reg = first_client.post(
+            "/backend-api/auth/register",
+            json={"email": "minh@fpt.com", "password": "secret", "full_name": "Minh Le"},
+        )
+        assert reg.status_code == 200
+        token = first_client.post(
+            "/backend-api/auth/login",
+            data={"username": "minh@fpt.com", "password": "secret"},
+        ).json()["access_token"]
+
+        stream = first_client.post(
+            "/backend-api/f/conversation",
+            json={"message": "First turn before restart"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert stream.status_code == 200
+        conv_id = first_client.get("/backend-api/conversations").json()[0]["id"]
+
+    # Simulate a fresh server process reconnecting to the same database file.
+    db.configure_database(db_url)
+    monkeypatch.setattr(ui_server, "MULTI_AGENT", object())
+    with TestClient(ui_server.app) as second_client:
+        convs = second_client.get("/backend-api/conversations").json()
+        assert [c["id"] for c in convs] == [conv_id]
+
+        conv = second_client.get(f"/backend-api/conversation/{conv_id}").json()
+        assert len(conv["messages"]) == 2
+        assert conv["messages"][0]["content"] == "First turn before restart"
+
+        captured.clear()
+        res = second_client.post(
+            "/backend-api/f/conversation",
+            json={"conversation_id": conv_id, "message": "Second turn after restart"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert res.status_code == 200
+        assert captured["email"] == "minh@fpt.com"
+        assert captured["user_id"] == "minh@fpt.com"
+
+        conv_after = second_client.get(f"/backend-api/conversation/{conv_id}").json()
+        assert len(conv_after["messages"]) == 4
+
+        assert second_client.delete(f"/backend-api/conversation/{conv_id}").json() == {"ok": True}
+        assert second_client.get(f"/backend-api/conversation/{conv_id}").status_code == 404

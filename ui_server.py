@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -10,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import uvicorn
-from langgraph.checkpoint.memory import InMemorySaver
+from sqlalchemy import delete, select
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
@@ -18,7 +19,19 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from agentic_graph import ask_multi_agent, build_agentic_graph
-from config import PROJECT_ROOT, has_api_key
+from config import AGENT_MAX_CONCURRENCY, MULTI_AGENT_MODE, PROJECT_ROOT, has_api_key
+from harness_graph import ask_harness, build_harness_graph
+from db import (
+    ConversationMessageRow,
+    ConversationRow,
+    SessionRow,
+    UserRow,
+    close_database,
+    delete_thread_checkpoints,
+    get_checkpointer,
+    get_session,
+    init_database,
+)
 from faq_agent import ask_faq, build_faq_agent  # noqa: F401 - kept for backward compatibility
 from rag.eval_runner import ensure_ingested
 
@@ -28,23 +41,32 @@ UI_DIR = PROJECT_ROOT.parent / "roadmap-docs" / "chat-platform"
 # Built lazily so `import ui_server` succeeds without OPENAI_API_KEY.
 FAQ_AGENT = None
 MULTI_AGENT = None
+HARNESS_AGENT = None
 
 
 def get_faq_agent():
     global FAQ_AGENT
     if FAQ_AGENT is None:
-        FAQ_AGENT = build_faq_agent(checkpointer=InMemorySaver())
+        FAQ_AGENT = build_faq_agent(checkpointer=get_checkpointer())
     return FAQ_AGENT
 
 
 def get_multi_agent():
     global MULTI_AGENT
     if MULTI_AGENT is None:
-        MULTI_AGENT = build_agentic_graph(checkpointer=InMemorySaver())
+        MULTI_AGENT = build_agentic_graph(checkpointer=get_checkpointer())
     return MULTI_AGENT
-CONVERSATIONS: dict[str, dict] = {}
-USERS: dict[str, str] = {}
-SESSIONS: dict[str, dict] = {}
+
+
+def get_harness_agent():
+    global HARNESS_AGENT
+    if HARNESS_AGENT is None:
+        HARNESS_AGENT = build_harness_graph(checkpointer=get_checkpointer())
+    return HARNESS_AGENT
+
+
+def get_multi_agent_mode() -> str:
+    return os.getenv("MULTI_AGENT_MODE", MULTI_AGENT_MODE).strip().lower()
 
 
 def _default_name(email: str) -> str:
@@ -56,9 +78,11 @@ def _resolve_session(request: Request) -> tuple[str, str]:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         token = auth[7:].strip()
-        session = SESSIONS.get(token)
-        if session:
-            return session["user_id"], session["email"]
+        if token:
+            with get_session() as db:
+                session = db.get(SessionRow, token)
+                if session is not None:
+                    return session.user_id, session.email
     return "u-42", "employee@fpt.com"
 
 
@@ -68,17 +92,29 @@ async def _ask_with_retry(
     user_id: str = "u-42",
     email: str = "employee@fpt.com",
 ) -> str:
-    """Run ask_multi_agent in a worker thread with one backoff retry on transient 429 limits."""
+    """Run the configured multi-agent graph in a worker thread with one backoff retry on 429 limits."""
+    use_harness = get_multi_agent_mode() == "harness"
     for attempt in range(2):
         try:
-            res = await asyncio.to_thread(
-                ask_multi_agent,
-                message,
-                app=get_multi_agent(),
-                thread_id=thread_id,
-                user_id=user_id,
-                email=email,
-            )
+            if use_harness:
+                res = await asyncio.to_thread(
+                    ask_harness,
+                    message,
+                    app=get_harness_agent(),
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    email=email,
+                    max_concurrency=AGENT_MAX_CONCURRENCY,
+                )
+            else:
+                res = await asyncio.to_thread(
+                    ask_multi_agent,
+                    message,
+                    app=get_multi_agent(),
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    email=email,
+                )
             return res["answer"] or "No answer was generated."
         except Exception as exc:  # noqa: BLE001 - surface error cleanly in UI
             err_text = f"{type(exc).__name__}: {exc}"
@@ -105,9 +141,22 @@ async def login(request: Request) -> JSONResponse:
     if not email or not password:
         return JSONResponse({"detail": "Email and password are required."}, status_code=400)
 
-    full_name = USERS.get(email) or _default_name(email)
-    token = f"fpt-dev-{uuid.uuid4().hex[:12]}"
-    SESSIONS[token] = {"email": email, "user_id": email, "full_name": full_name}
+    def _create_session() -> tuple[str, str]:
+        token = f"fpt-dev-{uuid.uuid4().hex[:12]}"
+        with get_session() as db:
+            user = db.get(UserRow, email)
+            full_name = user.full_name if user is not None else _default_name(email)
+            db.add(SessionRow(
+                token=token,
+                user_id=email,
+                email=email,
+                full_name=full_name,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            ))
+            db.commit()
+        return token, full_name
+
+    token, full_name = await asyncio.to_thread(_create_session)
     return JSONResponse({
         "access_token": token,
         "token_type": "bearer",
@@ -125,7 +174,20 @@ async def register(request: Request) -> JSONResponse:
     if not email or not password:
         return JSONResponse({"detail": "Email and password are required."}, status_code=400)
 
-    USERS[email] = full_name
+    def _upsert_user() -> None:
+        with get_session() as db:
+            user = db.get(UserRow, email)
+            if user is None:
+                db.add(UserRow(
+                    email=email,
+                    full_name=full_name,
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                ))
+            else:
+                user.full_name = full_name
+            db.commit()
+
+    await asyncio.to_thread(_upsert_user)
     return JSONResponse({"email": email, "full_name": full_name})
 
 
@@ -135,21 +197,42 @@ async def list_conversations(request: Request) -> JSONResponse:
         limit = max(1, int(request.query_params.get("limit", 20)))
     except ValueError:
         return JSONResponse({"detail": "skip and limit must be integers."}, status_code=400)
-    ordered = sorted(
-        CONVERSATIONS.values(),
-        key=lambda c: c["created_at"],
-        reverse=True,
-    )
-    items = [
-        {"id": c["id"], "title": c["title"], "created_at": c["created_at"]}
-        for c in ordered[skip : skip + limit]
-    ]
+
+    def _fetch() -> list[dict]:
+        with get_session() as db:
+            rows = db.scalars(
+                select(ConversationRow)
+                .order_by(ConversationRow.created_at.desc())
+                .offset(skip)
+                .limit(limit)
+            ).all()
+            return [{"id": r.id, "title": r.title, "created_at": r.created_at} for r in rows]
+
+    items = await asyncio.to_thread(_fetch)
     return JSONResponse(items)
 
 
 async def get_conversation(request: Request) -> JSONResponse:
     conv_id = request.path_params["conv_id"]
-    conv = CONVERSATIONS.get(conv_id)
+
+    def _fetch() -> dict | None:
+        with get_session() as db:
+            conv = db.get(ConversationRow, conv_id)
+            if conv is None:
+                return None
+            msgs = db.scalars(
+                select(ConversationMessageRow)
+                .where(ConversationMessageRow.conversation_id == conv_id)
+                .order_by(ConversationMessageRow.id.asc())
+            ).all()
+            return {
+                "id": conv.id,
+                "title": conv.title,
+                "created_at": conv.created_at,
+                "messages": [{"role": m.role, "content": m.content, "ts": m.ts} for m in msgs],
+            }
+
+    conv = await asyncio.to_thread(_fetch)
     if conv is None:
         return JSONResponse({"detail": "Conversation not found."}, status_code=404)
     return JSONResponse(conv)
@@ -157,8 +240,49 @@ async def get_conversation(request: Request) -> JSONResponse:
 
 async def delete_conversation(request: Request) -> JSONResponse:
     conv_id = request.path_params["conv_id"]
-    CONVERSATIONS.pop(conv_id, None)
+
+    def _delete() -> None:
+        with get_session() as db:
+            db.execute(delete(ConversationRow).where(ConversationRow.id == conv_id))
+            db.commit()
+        delete_thread_checkpoints(conv_id)
+
+    await asyncio.to_thread(_delete)
     return JSONResponse({"ok": True})
+
+
+def _save_user_message(conv_id: str, message: str, user_email: str) -> None:
+    with get_session() as db:
+        conv = db.get(ConversationRow, conv_id)
+        if conv is None:
+            title = message[:36] + ("…" if len(message) > 36 else "")
+            db.add(ConversationRow(
+                id=conv_id,
+                title=title,
+                user_email=user_email,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            ))
+            db.flush()
+        db.add(ConversationMessageRow(
+            conversation_id=conv_id,
+            role="user",
+            content=message,
+            ts=int(time.time() * 1000),
+        ))
+        db.commit()
+
+
+def _save_assistant_message(conv_id: str, answer: str) -> None:
+    with get_session() as db:
+        if db.get(ConversationRow, conv_id) is None:
+            return
+        db.add(ConversationMessageRow(
+            conversation_id=conv_id,
+            role="assistant",
+            content=answer,
+            ts=int(time.time() * 1000),
+        ))
+        db.commit()
 
 
 async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
@@ -170,31 +294,13 @@ async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
         return JSONResponse({"detail": "Message cannot be empty."}, status_code=400)
 
     conv_id = payload.get("conversation_id") or uuid.uuid4().hex[:12]
-    if conv_id not in CONVERSATIONS:
-        title = message[:36] + ("…" if len(message) > 36 else "")
-        CONVERSATIONS[conv_id] = {
-            "id": conv_id,
-            "title": title,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "messages": [],
-        }
-
-    CONVERSATIONS[conv_id]["messages"].append({
-        "role": "user",
-        "content": message,
-        "ts": int(time.time() * 1000),
-    })
-
-    user_id, user_email = _resolve_session(request)
+    user_id, user_email = await asyncio.to_thread(_resolve_session, request)
+    await asyncio.to_thread(_save_user_message, conv_id, message, user_email)
 
     async def event_stream():
         yield f"data: {json.dumps({'conversation_id': conv_id, 'content': ''})}\n\n"
         answer = await _ask_with_retry(message, conv_id, user_id=user_id, email=user_email)
-        CONVERSATIONS[conv_id]["messages"].append({
-            "role": "assistant",
-            "content": answer,
-            "ts": int(time.time() * 1000),
-        })
+        await asyncio.to_thread(_save_assistant_message, conv_id, answer)
 
         tokens = re.findall(r"\S+\s*", answer) or [answer]
         for i in range(0, len(tokens), 3):
@@ -212,8 +318,16 @@ async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
 
 @asynccontextmanager
 async def lifespan(_app: Starlette):
+    global FAQ_AGENT, MULTI_AGENT, HARNESS_AGENT
+    await asyncio.to_thread(init_database)
     await asyncio.to_thread(ensure_ingested)
-    yield
+    try:
+        yield
+    finally:
+        FAQ_AGENT = None
+        MULTI_AGENT = None
+        HARNESS_AGENT = None
+        await asyncio.to_thread(close_database)
 
 
 class _NoCacheStaticFiles(StaticFiles):

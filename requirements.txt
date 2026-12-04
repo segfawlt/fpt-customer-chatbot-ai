@@ -1,12 +1,13 @@
-# Base plumbing + Goal 1 RAG + Phase 1/2 Multimodal/GraphRAG + Multi-Agent dependencies.
-# Later stages append here:
-#   Goal 3/4: faiss-cpu, langgraph-checkpoint-sqlite
+# Base plumbing + Goal 1 RAG + Phase 1/2 Multimodal/GraphRAG + Multi-Agent + Postgres persistence.
 langchain>=1.0
 langchain-openai>=1.0
 langchain-chroma>=0.2
 langchain-text-splitters>=0.3
 langchain-tavily>=0.1.0
 langgraph>=1.0
+langgraph-checkpoint-postgres>=2.0
+psycopg[binary,pool]>=3.2
+sqlalchemy>=2.0
 python-dotenv>=1.0
 rank-bm25>=0.2.2
 pypdf>=5.0

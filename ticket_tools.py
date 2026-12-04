@@ -16,6 +16,7 @@ Business failures ("unknown ticket id") are also observations, not
 exceptions - the model reads them and can tell the user.
 """
 
+import logging
 import re
 import uuid
 from datetime import datetime
@@ -23,6 +24,11 @@ from typing import Literal, Optional
 
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import SQLAlchemyError
+
+from db import TableView, TicketRow, get_session
+
+logger = logging.getLogger(__name__)
 
 # ----------------------------------------------------------------------
 # The contracts (schema = what the model must fill)
@@ -96,12 +102,10 @@ class CancelTicket(BaseModel):
 
 
 # ----------------------------------------------------------------------
-# The permanent mock store (D7) - record keys match the exam table exactly:
-# ticket_id, content, description, customer_name, customer_phone, email,
-# status, created_at
+# Database-backed store (D7 contract-first records in `tickets` table)
 # ----------------------------------------------------------------------
 
-TICKETS: dict[str, dict] = {}
+TICKETS = TableView(TicketRow, "ticket_id")
 
 
 def _record(ticket_id: str, ticket: CreateTicket, status: TicketStatus) -> dict:
@@ -139,14 +143,27 @@ def create_ticket(ticket: CreateTicket) -> str:
     """Open a new FPT support ticket. Use when a customer reports an issue
     that support staff must handle. New tickets start with status Pending."""
     ticket_id = uuid.uuid4().hex[:8]
-    TICKETS[ticket_id] = _record(ticket_id, ticket, "Pending")
-    return f"Ticket {ticket_id} created with status Pending.\n{_format(TICKETS[ticket_id])}"
+    data = _record(ticket_id, ticket, "Pending")
+    try:
+        with get_session() as db:
+            db.add(TicketRow(**data))
+            db.commit()
+    except SQLAlchemyError as exc:
+        logger.warning("Database error in create_ticket: %s", exc)
+        return f"TOOL ERROR: database unavailable while accessing tickets ({type(exc).__name__})."
+    return f"Ticket {ticket_id} created with status Pending.\n{_format(data)}"
 
 
 @tool
 def track_ticket(track: TrackTicket) -> str:
     """Look up one FPT support ticket by id and show its current details."""
-    record = TICKETS.get(track.ticket_id)
+    try:
+        with get_session() as db:
+            row = db.get(TicketRow, track.ticket_id)
+            record = row.to_dict() if row is not None else None
+    except SQLAlchemyError as exc:
+        logger.warning("Database error in track_ticket: %s", exc)
+        return f"TOOL ERROR: database unavailable while accessing tickets ({type(exc).__name__})."
     if record is None:
         return f"TOOL ERROR: no ticket with id '{track.ticket_id}'. " \
                "Check the id with the customer or offer to create a new ticket."
@@ -157,47 +174,61 @@ def track_ticket(track: TrackTicket) -> str:
 def update_ticket(update: UpdateTicket) -> str:
     """Update an FPT support ticket. Only the fields you provide change;
     everything else keeps its current value."""
-    record = TICKETS.get(update.ticket_id)
-    if record is None:
-        return f"TOOL ERROR: no ticket with id '{update.ticket_id}'. " \
-               "Check the id with the customer."
+    try:
+        with get_session() as db:
+            row = db.get(TicketRow, update.ticket_id)
+            if row is None:
+                return f"TOOL ERROR: no ticket with id '{update.ticket_id}'. " \
+                       "Check the id with the customer."
 
-    current_status: TicketStatus = record["status"]
-    if update.status is not None and update.status != current_status:
-        allowed = ALLOWED_TICKET_TRANSITIONS.get(current_status, set())
-        if update.status not in allowed:
-            allowed_str = ", ".join(sorted(allowed)) or "none"
-            return (
-                f"TOOL ERROR: invalid ticket status transition {current_status} -> {update.status} "
-                f"for ticket {update.ticket_id} (allowed next: {allowed_str})."
-            )
+            current_status: TicketStatus = row.status  # type: ignore[assignment]
+            if update.status is not None and update.status != current_status:
+                allowed = ALLOWED_TICKET_TRANSITIONS.get(current_status, set())
+                if update.status not in allowed:
+                    allowed_str = ", ".join(sorted(allowed)) or "none"
+                    return (
+                        f"TOOL ERROR: invalid ticket status transition {current_status} -> {update.status} "
+                        f"for ticket {update.ticket_id} (allowed next: {allowed_str})."
+                    )
 
-    changed = []
-    for field in ("content", "description", "customer_name",
-                  "customer_phone", "email", "status"):
-        value = getattr(update, field)
-        if value is not None:
-            record[field] = value
-            changed.append(f"{field}={value!r}")
-    if not changed:
-        return f"Nothing to update on ticket {update.ticket_id} - no fields provided."
+            changed = []
+            for field in ("content", "description", "customer_name",
+                          "customer_phone", "email", "status"):
+                value = getattr(update, field)
+                if value is not None:
+                    setattr(row, field, value)
+                    changed.append(f"{field}={value!r}")
+            if not changed:
+                return f"Nothing to update on ticket {update.ticket_id} - no fields provided."
+            db.commit()
+            record = row.to_dict()
+    except SQLAlchemyError as exc:
+        logger.warning("Database error in update_ticket: %s", exc)
+        return f"TOOL ERROR: database unavailable while accessing tickets ({type(exc).__name__})."
     return f"Ticket {update.ticket_id} updated ({', '.join(changed)}).\n{_format(record)}"
 
 
 @tool
 def cancel_ticket(cancel: CancelTicket) -> str:
     """Cancel an FPT support ticket by setting its status to Canceled."""
-    record = TICKETS.get(cancel.ticket_id)
-    if record is None:
-        return f"TOOL ERROR: no ticket with id '{cancel.ticket_id}'. " \
-               "Check the id with the customer."
-    current_status: TicketStatus = record["status"]
-    if "Canceled" not in ALLOWED_TICKET_TRANSITIONS.get(current_status, set()):
-        return (
-            f"TOOL ERROR: ticket {cancel.ticket_id} is already {current_status} "
-            "and cannot be canceled."
-        )
-    record["status"] = "Canceled"
+    try:
+        with get_session() as db:
+            row = db.get(TicketRow, cancel.ticket_id)
+            if row is None:
+                return f"TOOL ERROR: no ticket with id '{cancel.ticket_id}'. " \
+                       "Check the id with the customer."
+            current_status: TicketStatus = row.status  # type: ignore[assignment]
+            if "Canceled" not in ALLOWED_TICKET_TRANSITIONS.get(current_status, set()):
+                return (
+                    f"TOOL ERROR: ticket {cancel.ticket_id} is already {current_status} "
+                    "and cannot be canceled."
+                )
+            row.status = "Canceled"
+            db.commit()
+            record = row.to_dict()
+    except SQLAlchemyError as exc:
+        logger.warning("Database error in cancel_ticket: %s", exc)
+        return f"TOOL ERROR: database unavailable while accessing tickets ({type(exc).__name__})."
     return f"Ticket {cancel.ticket_id} canceled.\n{_format(record)}"
 
 

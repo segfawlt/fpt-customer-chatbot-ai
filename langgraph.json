@@ -5,6 +5,7 @@
     "a01-chatbot": "./graph.py:build_graph",
     "a02-research": "./research_graph.py:build_research_graph",
     "a03-chatbot": "./agentic_graph.py:build_agentic_graph",
+    "harness-chatbot": "./harness_graph.py:build_harness_graph",
     "faq-agent": "./faq_agent.py:get_faq_graph"
   }
 }

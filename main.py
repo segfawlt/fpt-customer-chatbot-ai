@@ -3,11 +3,15 @@
 Modes:
   python main.py               interactive chat with the FULL multi-agent
                                system (Primary <-> FAQ/IT/Ticket/Booking)
+  python main.py --harness     interactive chat with the PARALLEL harness
+                               supervisor (Send() fan-out across workers)
+  python main.py --harness-demo scripted parallel fan-out demo end to end
   python main.py --basic       interactive chat with the A01 keyword chatbot
   python main.py --demo        A01 scripted demo: routing paths + memory proof
   python main.py --research    A02 ReAct demo: multi-expert loop + seatbelt proof
   python main.py --multi       A03 scripted demo: the two-loop machine end to end
   python main.py --faq [q]     Goal 1 standalone FAQ agent (one-shot or REPL)
+  python main.py --ui [--harness] launch Web UI server on :4180
   python main.py --ping        provider connectivity check (base scaffold)
 
 Every interactive mode needs OPENAI_API_KEY, or FAKE_LLM=1 for keyless
@@ -15,6 +19,7 @@ scripted behavior.
 """
 
 import logging
+import os
 import sys
 
 from langchain_core.messages import HumanMessage
@@ -247,28 +252,38 @@ def run_multi_turn(app, text: str, config: dict, stack: list, first: bool) -> li
 def chat_multi() -> None:
     """The showable one: talk to the real multi-agent system in the terminal."""
     from agentic_graph import build_agentic_graph
+    from db import close_database, get_checkpointer, init_database
 
     if not (has_api_key() or FAKE_LLM):
         sys.exit("No OPENAI_API_KEY and FAKE_LLM unset - copy env.example to .env.")
 
-    app = build_agentic_graph()
-    config = {"configurable": {"thread_id": LIVE_THREAD}}
-    stack: list = []
-    print(f"FPT multi-agent chat - thread {LIVE_THREAD!r}, Ctrl-C to exit")
-    print("(Primary Assistant routes to FAQ, IT Support, Ticket, and Booking specialists.)\n")
-    first = True
-    while True:
-        try:
-            text = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not text:
-            continue
-        if text.lower() in ("quit", "exit"):
-            break
-        stack = run_multi_turn(app, text, config, stack, first)
-        first = False
+    init_database()
+    try:
+        app = build_agentic_graph(checkpointer=get_checkpointer())
+        config = {"configurable": {"thread_id": LIVE_THREAD}}
+        existing = app.get_state(config).values or {}
+        stack: list = list(existing.get("dialog_state") or [])
+        first = not bool(existing.get("conversation_id"))
+        prior_count = len(existing.get("messages") or [])
+        print(f"FPT multi-agent chat - thread {LIVE_THREAD!r}, Ctrl-C to exit")
+        print("(Primary Assistant routes to FAQ, IT Support, Ticket, and Booking specialists.)")
+        if prior_count:
+            print(f"(resumed {prior_count} prior messages from storage)")
+        print()
+        while True:
+            try:
+                text = input("> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not text:
+                continue
+            if text.lower() in ("quit", "exit"):
+                break
+            stack = run_multi_turn(app, text, config, stack, first)
+            first = False
+    finally:
+        close_database()
 
 
 def run_faq_turn(app, question: str, config: dict) -> None:
@@ -289,32 +304,35 @@ def chat_faq(initial_question: str | None = None) -> None:
     """Goal 1c: Standalone FAQ agent CLI (single-shot if question passed, else REPL)."""
     if not logging.getLogger().handlers:
         logging.basicConfig(level=logging.WARNING, format="%(levelname)s [%(name)s] %(message)s")
-    from langgraph.checkpoint.memory import InMemorySaver
-
+    from db import close_database, get_checkpointer, init_database
     from faq_agent import build_faq_agent
 
     if not has_api_key():
         sys.exit("No OPENAI_API_KEY found. Copy env.example to .env, set it, rerun.")
 
-    app = build_faq_agent(checkpointer=InMemorySaver())
-    config = {"configurable": {"thread_id": "faq-cli"}, "recursion_limit": 16}
+    init_database()
+    try:
+        app = build_faq_agent(checkpointer=get_checkpointer())
+        config = {"configurable": {"thread_id": "faq-cli"}, "recursion_limit": 16}
 
-    if initial_question:
-        run_faq_turn(app, initial_question, config)
-        return
+        if initial_question:
+            run_faq_turn(app, initial_question, config)
+            return
 
-    print("FPT FAQ Policy Agent - thread 'faq-cli', Ctrl-C to exit\n")
-    while True:
-        try:
-            text = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not text:
-            continue
-        if text.lower() in ("quit", "exit"):
-            break
-        run_faq_turn(app, text, config)
+        print("FPT FAQ Policy Agent - thread 'faq-cli', Ctrl-C to exit\n")
+        while True:
+            try:
+                text = input("> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not text:
+                continue
+            if text.lower() in ("quit", "exit"):
+                break
+            run_faq_turn(app, text, config)
+    finally:
+        close_database()
 
 
 def chat() -> None:
@@ -337,6 +355,101 @@ def chat() -> None:
         first = False
 
 
+def harness_demo() -> None:
+    """Scripted parallel harness demo: one compound turn fans out concurrently."""
+    from config import AGENT_MAX_CONCURRENCY
+    from db import close_database, get_checkpointer, init_database
+    from harness_graph import build_harness_graph
+
+    init_database()
+    try:
+        app = build_harness_graph(checkpointer=get_checkpointer())
+        run_config = {
+            "configurable": {"thread_id": "harness-demo"},
+            "recursion_limit": 25,
+            "max_concurrency": AGENT_MAX_CONCURRENCY,
+        }
+        query = (
+            "What is the annual leave WFH policy, also troubleshoot docker 502 error, "
+            "and book a meeting room for sprint planning?"
+        )
+        print(f"- parallel harness demo (max_concurrency={AGENT_MAX_CONCURRENCY}) -")
+        print(f"you:  {query}")
+        payload = {
+            "messages": [HumanMessage(content=query)],
+            "conversation_id": "harness-demo",
+            "user_id": "u-42",
+            "email": "dom@fpt.com",
+            "wave_count": 0,
+        }
+        for chunk in app.stream(payload, run_config, stream_mode="updates"):
+            for node_name, update in chunk.items():
+                print(f"  node -> {node_name}")
+                if isinstance(update, dict):
+                    print_patch(update, [])
+        values = app.get_state(run_config).values
+        print(f"bot:  {values['messages'][-1].content}\n")
+    finally:
+        close_database()
+
+
+def chat_harness() -> None:
+    """Interactive REPL against the parallel Send() supervisor harness."""
+    from config import AGENT_MAX_CONCURRENCY
+    from db import close_database, get_checkpointer, init_database
+    from harness_graph import build_harness_graph
+
+    if not (has_api_key() or FAKE_LLM):
+        sys.exit("No OPENAI_API_KEY and FAKE_LLM unset - copy env.example to .env.")
+
+    init_database()
+    try:
+        app = build_harness_graph(checkpointer=get_checkpointer())
+        thread_id = "harness-live"
+        run_config = {
+            "configurable": {"thread_id": thread_id},
+            "recursion_limit": 25,
+            "max_concurrency": AGENT_MAX_CONCURRENCY,
+        }
+        existing = app.get_state(run_config).values or {}
+        first = not bool(existing.get("conversation_id"))
+        prior_count = len(existing.get("messages") or [])
+        print(f"FPT parallel harness chat - thread {thread_id!r} (max_concurrency={AGENT_MAX_CONCURRENCY}), Ctrl-C to exit")
+        print("(Supervisor fans out independent tasks to FAQ, IT, Ticket, and Booking workers in parallel.)")
+        if prior_count:
+            print(f"(resumed {prior_count} prior messages from storage)")
+        print()
+        while True:
+            try:
+                text = input("> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not text:
+                continue
+            if text.lower() in ("quit", "exit"):
+                break
+            payload: dict = {"messages": [HumanMessage(content=text)]}
+            if first:
+                payload.update({
+                    "conversation_id": thread_id,
+                    "user_id": "u-42",
+                    "email": "dom@fpt.com",
+                    "wave_count": 0,
+                })
+                first = False
+            print(f"you:  {text}")
+            for chunk in app.stream(payload, run_config, stream_mode="updates"):
+                for node_name, update in chunk.items():
+                    print(f"  node -> {node_name}")
+                    if isinstance(update, dict):
+                        print_patch(update, [])
+            values = app.get_state(run_config).values
+            print(f"bot:  {values['messages'][-1].content or '(no text answer)'}\n")
+    finally:
+        close_database()
+
+
 if __name__ == "__main__":
     if "--ping" in sys.argv:
         if not has_api_key():
@@ -352,14 +465,20 @@ if __name__ == "__main__":
         research_demo()
     elif "--multi" in sys.argv:
         multi_demo()
+    elif "--harness-demo" in sys.argv:
+        harness_demo()
     elif "--faq" in sys.argv:
         idx = sys.argv.index("--faq")
         rest = [arg for arg in sys.argv[idx + 1 :] if not arg.startswith("--")]
         chat_faq(" ".join(rest) if rest else None)
     elif "--ui" in sys.argv:
+        if "--harness" in sys.argv:
+            os.environ["MULTI_AGENT_MODE"] = "harness"
         from ui_server import run_ui_server
 
         run_ui_server(port=4180)
+    elif "--harness" in sys.argv:
+        chat_harness()
     elif "--basic" in sys.argv:
         chat()
     else:
