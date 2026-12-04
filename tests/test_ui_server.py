@@ -185,3 +185,63 @@ def test_ui_state_persists_across_server_restart(tmp_path, monkeypatch):
 
         assert second_client.delete(f"/backend-api/conversation/{conv_id}").json() == {"ok": True}
         assert second_client.get(f"/backend-api/conversation/{conv_id}").status_code == 404
+
+
+def test_context_and_manual_compact_endpoints_preserve_sql_transcript(monkeypatch, tmp_path):
+    import config as cfg
+    from agentic_graph import ask_multi_agent as real_ask_multi_agent, build_agentic_graph
+
+    monkeypatch.setattr(cfg, "FAKE_LLM", True)
+    monkeypatch.setattr("agents.FAKE_LLM", True)
+    monkeypatch.setenv("COMPACT_TRIGGER_TOKENS", "100000")
+    monkeypatch.setenv("COMPACT_KEEP_RECENT_TURNS", "1")
+    db.configure_database(f"sqlite:///{tmp_path / 'ui_compact.db'}")
+    monkeypatch.setattr(ui_server, "ensure_ingested", lambda: None)
+
+    graph = build_agentic_graph(checkpointer=db.get_checkpointer())
+    monkeypatch.setattr(ui_server, "MULTI_AGENT", graph)
+    monkeypatch.setattr(ui_server, "ask_multi_agent", real_ask_multi_agent)
+
+    with TestClient(ui_server.app) as c:
+        assert c.get("/backend-api/conversation/missing/context").status_code == 404
+        assert c.post("/backend-api/conversation/missing/compact").status_code == 404
+
+        conv_id = "ui-compact-thread"
+        for q in (
+            "Hello there, I am Dom.",
+            "My laptop screen flickers, I need help",
+            "What is the WFH policy?",
+        ):
+            res = c.post(
+                "/backend-api/f/conversation",
+                json={"conversation_id": conv_id, "message": q},
+            )
+            assert res.status_code == 200
+            assert "data: [DONE]" in res.text
+
+        ctx_before = c.get(f"/backend-api/conversation/{conv_id}/context")
+        assert ctx_before.status_code == 200
+        assert ctx_before.json()["turn_count"] == 3
+        assert ctx_before.json()["has_summary"] is False
+
+        comp_res = c.post(f"/backend-api/conversation/{conv_id}/compact")
+        assert comp_res.status_code == 200
+        body = comp_res.json()
+        assert body["compacted"] is True
+        assert body["removed_count"] > 0
+        assert body["context"]["has_summary"] is True
+        assert body["context"]["turn_count"] == 1
+
+        # Web UI SQL transcript must remain completely unpruned for the user.
+        transcript = c.get(f"/backend-api/conversation/{conv_id}").json()["messages"]
+        assert len(transcript) == 6
+
+        # Sending /compact via chat stream compacts without adding a SQL user turn.
+        slash_res = c.post(
+            "/backend-api/f/conversation",
+            json={"conversation_id": conv_id, "message": "/compact"},
+        )
+        assert slash_res.status_code == 200
+        assert "data: [DONE]" in slash_res.text
+        transcript_after = c.get(f"/backend-api/conversation/{conv_id}").json()["messages"]
+        assert len(transcript_after) == 6

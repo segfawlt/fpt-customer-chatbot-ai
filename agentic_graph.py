@@ -38,6 +38,7 @@ from agents import (
     route_ticket_agent,
 )
 from booking_tools import BOOKING_TOOLS
+from compaction import get_thread_context_status, make_compact_node
 from it_tools import IT_TOOLS
 from rag.guardrails import check_input_guardrail
 from rag.retriever import search_policies
@@ -81,6 +82,8 @@ def build_agentic_graph(checkpointer=None):
     )
     builder.add_node("pop_dialog", pop_dialog_state)
     builder.add_edge("pop_dialog", "primary_assistant")
+    builder.add_node("compact", make_compact_node())
+    builder.add_edge("compact", END)
 
     specialists = [
         ("entry_ticket", "Ticket Support Agent", "ticket_agent", TICKET_PROMPT, TICKET_TOOLS, fake_ticket_agent, "ticket_tools", route_ticket_agent),
@@ -90,7 +93,7 @@ def build_agentic_graph(checkpointer=None):
     ]
 
     start_map = {"primary_assistant": "primary_assistant"}
-    primary_map = {"end": END}
+    primary_map = {"end": "compact"}
 
     for entry_node, title, agent_node, prompt, tools, fake_fn, tool_node, router_fn in specialists:
         builder.add_node(entry_node, create_entry_node(title, agent_node))
@@ -101,7 +104,7 @@ def build_agentic_graph(checkpointer=None):
         builder.add_conditional_edges(
             agent_node,
             router_fn,
-            {"pop_dialog": "pop_dialog", tool_node: tool_node, "end": END},
+            {"pop_dialog": "pop_dialog", tool_node: tool_node, "end": "compact"},
         )
         builder.add_edge(tool_node, agent_node)
 
@@ -164,4 +167,5 @@ def ask_multi_agent(
         "nodes": executed_nodes,
         "dialog_state": list(values.get("dialog_state") or []),
         "blocked_by": None,
+        "context_status": get_thread_context_status(compiled, thread_id),
     }

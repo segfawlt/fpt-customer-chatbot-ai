@@ -31,6 +31,47 @@ _EOL_EMBEDDING_FALLBACKS = {
 
 BASE_URL = os.getenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
 CHATBOT_MODEL = os.getenv("CHATBOT_MODEL", "~recursive/flint-latest:free")
+DEFAULT_MODEL_CONTEXT_WINDOW = 262_144
+
+# Per-model context window sizes so auto-compact scales safely per provider slug.
+MODEL_CONTEXT_WINDOWS: dict[str, int] = {
+    "~recursive/flint-latest:free": 262_144,
+    "liquid/lfm-3-1.7b:free": 32_768,
+    "openai/gpt-4o-mini": 128_000,
+    "openai/gpt-4o": 128_000,
+    "anthropic/claude-3.5-sonnet": 200_000,
+    "anthropic/claude-sonnet-4": 200_000,
+    "google/gemini-2.5-flash": 1_000_000,
+    "google/gemini-2.5-pro": 1_000_000,
+}
+
+# Compaction harness settings (env-overridable; 150k sweet spot for 262k models).
+COMPACT_TRIGGER_TOKENS = int(os.getenv("COMPACT_TRIGGER_TOKENS", "150000"))
+COMPACT_OUTPUT_RESERVE = int(os.getenv("COMPACT_OUTPUT_RESERVE", "8192"))
+COMPACT_BUFFER_TOKENS = int(os.getenv("COMPACT_BUFFER_TOKENS", "12000"))
+COMPACT_KEEP_RECENT_TURNS = max(1, int(os.getenv("COMPACT_KEEP_RECENT_TURNS", "3")))
+COMPACT_MAX_FAILURES = max(1, int(os.getenv("COMPACT_MAX_FAILURES", "3")))
+COMPACT_MIN_REDUCTION_RATIO = float(os.getenv("COMPACT_MIN_REDUCTION_RATIO", "0.15"))
+COMPACT_TOOL_STUB_MIN_CHARS = max(100, int(os.getenv("COMPACT_TOOL_STUB_MIN_CHARS", "800")))
+
+
+def get_model_context_window(model_name: Optional[str] = None) -> int:
+    """Return the configured context window for the active model (env override wins)."""
+    raw_override = os.getenv("MODEL_CONTEXT_WINDOW", "").strip()
+    if raw_override:
+        try:
+            parsed = int(raw_override)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+
+    target = (model_name or os.getenv("CHATBOT_MODEL", CHATBOT_MODEL)).strip()
+    if target in MODEL_CONTEXT_WINDOWS:
+        return MODEL_CONTEXT_WINDOWS[target]
+    if target.endswith(":free") and target[:-5] in MODEL_CONTEXT_WINDOWS:
+        return MODEL_CONTEXT_WINDOWS[target[:-5]]
+    return DEFAULT_MODEL_CONTEXT_WINDOW
 _raw_embedding_model = os.getenv("EMBEDDING_MODEL", "nvidia/nemotron-3.5-embed-1b:free")
 if _raw_embedding_model in _EOL_EMBEDDING_FALLBACKS:
     EMBEDDING_MODEL = _EOL_EMBEDDING_FALLBACKS[_raw_embedding_model]

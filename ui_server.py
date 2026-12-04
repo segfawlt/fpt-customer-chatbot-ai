@@ -19,6 +19,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from agentic_graph import ask_multi_agent, build_agentic_graph
+from compaction import get_thread_context_status, manual_compact_thread
 from config import AGENT_MAX_CONCURRENCY, MULTI_AGENT_MODE, PROJECT_ROOT, has_api_key
 from harness_graph import ask_harness, build_harness_graph
 from db import (
@@ -67,6 +68,20 @@ def get_harness_agent():
 
 def get_multi_agent_mode() -> str:
     return os.getenv("MULTI_AGENT_MODE", MULTI_AGENT_MODE).strip().lower()
+
+
+def _get_active_graph():
+    return get_harness_agent() if get_multi_agent_mode() == "harness" else get_multi_agent()
+
+
+def _safe_context_status(conv_id: str) -> dict | None:
+    graph = HARNESS_AGENT if get_multi_agent_mode() == "harness" else MULTI_AGENT
+    if graph is None or not hasattr(graph, "get_state"):
+        return None
+    try:
+        return get_thread_context_status(graph, conv_id)
+    except Exception:  # noqa: BLE001 - keep SSE stream resilient in tests/offline stubs
+        return None
 
 
 def _default_name(email: str) -> str:
@@ -251,6 +266,49 @@ async def delete_conversation(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+def _thread_exists(conv_id: str) -> bool:
+    with get_session() as db:
+        if db.get(ConversationRow, conv_id) is not None:
+            return True
+    graph = HARNESS_AGENT if get_multi_agent_mode() == "harness" else MULTI_AGENT
+    if graph is not None and hasattr(graph, "get_state"):
+        try:
+            vals = graph.get_state({"configurable": {"thread_id": conv_id}}).values or {}
+            if vals.get("messages") or vals.get("conversation_id"):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+async def get_conversation_context(request: Request) -> JSONResponse:
+    conv_id = request.path_params["conv_id"]
+
+    def _fetch() -> dict | None:
+        if not _thread_exists(conv_id):
+            return None
+        return get_thread_context_status(_get_active_graph(), conv_id)
+
+    status = await asyncio.to_thread(_fetch)
+    if status is None:
+        return JSONResponse({"detail": "Conversation not found."}, status_code=404)
+    return JSONResponse(status)
+
+
+async def compact_conversation(request: Request) -> JSONResponse:
+    conv_id = request.path_params["conv_id"]
+
+    def _compact() -> dict | None:
+        if not _thread_exists(conv_id):
+            return None
+        return manual_compact_thread(_get_active_graph(), conv_id)
+
+    result = await asyncio.to_thread(_compact)
+    if result is None:
+        return JSONResponse({"detail": "Conversation not found."}, status_code=404)
+    return JSONResponse(result)
+
+
 def _save_user_message(conv_id: str, message: str, user_email: str) -> None:
     with get_session() as db:
         conv = db.get(ConversationRow, conv_id)
@@ -293,7 +351,39 @@ async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
     if not message:
         return JSONResponse({"detail": "Message cannot be empty."}, status_code=400)
 
-    conv_id = payload.get("conversation_id") or uuid.uuid4().hex[:12]
+    conv_id = payload.get("conversation_id")
+    if message.lower() == "/compact":
+        if not conv_id:
+            async def no_conv_stream():
+                msg_text = "Start a conversation first before running `/compact`."
+                yield f"data: {json.dumps({'conversation_id': None, 'content': msg_text})}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(
+                no_conv_stream(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        async def compact_stream():
+            res = await asyncio.to_thread(manual_compact_thread, _get_active_graph(), conv_id)
+            if res["compacted"]:
+                summary_text = (
+                    f"Compacted {res['removed_count']} older messages "
+                    f"({res['tokens_before']:,} -> {res['tokens_after']:,} tokens)."
+                )
+            else:
+                summary_text = f"Skipped compaction ({res['reason']})."
+            yield f"data: {json.dumps({'conversation_id': conv_id, 'content': summary_text, 'context': res['context']})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            compact_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    conv_id = conv_id or uuid.uuid4().hex[:12]
     user_id, user_email = await asyncio.to_thread(_resolve_session, request)
     await asyncio.to_thread(_save_user_message, conv_id, message, user_email)
 
@@ -307,6 +397,9 @@ async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
             piece = "".join(tokens[i : i + 3])
             yield f"data: {json.dumps({'conversation_id': conv_id, 'content': piece})}\n\n"
             await asyncio.sleep(0.012)
+        ctx = await asyncio.to_thread(_safe_context_status, conv_id)
+        if ctx is not None:
+            yield f"data: {json.dumps({'conversation_id': conv_id, 'context': ctx})}\n\n"
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
@@ -346,6 +439,8 @@ def create_app() -> Starlette:
         Route("/backend-api/conversations", list_conversations, methods=["GET"]),
         Route("/backend-api/conversation/{conv_id}", get_conversation, methods=["GET"]),
         Route("/backend-api/conversation/{conv_id}", delete_conversation, methods=["DELETE"]),
+        Route("/backend-api/conversation/{conv_id}/context", get_conversation_context, methods=["GET"]),
+        Route("/backend-api/conversation/{conv_id}/compact", compact_conversation, methods=["POST"]),
         Route("/backend-api/f/conversation", chat_stream, methods=["POST"]),
         Mount("/", _NoCacheStaticFiles(directory=str(UI_DIR), html=True), name="ui"),
     ]

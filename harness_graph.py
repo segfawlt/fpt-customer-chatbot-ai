@@ -21,11 +21,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph, add_messages
 from langgraph.types import Send
 from pydantic import BaseModel, Field
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 import config
 from agentic import inject_user_context
 from booking_tools import BOOKING_TOOLS
+from compaction import get_thread_context_status, invoke_llm_with_compaction_guard, make_compact_node
 from config import AGENT_MAX_CONCURRENCY, get_llm
 from faq_agent import FAQ_PROMPT
 from it_tools import IT_TOOLS
@@ -51,6 +52,9 @@ class HarnessState(TypedDict):
     user_id: str
     email: Optional[str]
     wave_count: int
+    summary: NotRequired[str]
+    compact_failures: NotRequired[int]
+    last_compact_msg_id: NotRequired[str]
 
 
 class WorkerTaskInput(TypedDict):
@@ -536,20 +540,37 @@ def supervisor_node(state: HarnessState) -> dict:
         return fake_supervisor(state, max_waves=MAX_SUPERVISOR_WAVES)
 
     wave_count = int(state.get("wave_count") or 0)
-    messages = [SystemMessage(content=_build_supervisor_prompt()), *state["messages"]]
+    prompt = _build_supervisor_prompt()
 
     if wave_count >= MAX_SUPERVISOR_WAVES:
-        reply = _invoke_llm_with_retry(
+        reply, patch = invoke_llm_with_compaction_guard(
             get_llm(temperature=0.2),
-            [*messages, HumanMessage(content="Synthesize the final answer now without delegating further.")],
+            prompt,
+            state,
+            _invoke_llm_with_retry,
+            extra_messages=[HumanMessage(content="Synthesize the final answer now without delegating further.")],
         )
-        return {"messages": [reply], "wave_count": 0}
+        out = {
+            "messages": [*(patch.get("messages") or []), reply],
+            "wave_count": 0,
+        }
+    else:
+        llm = get_llm(temperature=0.2).bind_tools(DELEGATION_TOOLS)
+        reply, patch = invoke_llm_with_compaction_guard(
+            llm,
+            prompt,
+            state,
+            _invoke_llm_with_retry,
+        )
+        out = {
+            "messages": [*(patch.get("messages") or []), reply],
+            "wave_count": wave_count + 1 if getattr(reply, "tool_calls", None) else 0,
+        }
 
-    llm = get_llm(temperature=0.2).bind_tools(DELEGATION_TOOLS)
-    reply = _invoke_llm_with_retry(llm, messages)
-    if getattr(reply, "tool_calls", None):
-        return {"messages": [reply], "wave_count": wave_count + 1}
-    return {"messages": [reply], "wave_count": 0}
+    for key in ("summary", "compact_failures", "last_compact_msg_id"):
+        if key in patch:
+            out[key] = patch[key]
+    return out
 
 
 def route_supervisor(state: HarnessState):
@@ -557,7 +578,7 @@ def route_supervisor(state: HarnessState):
     last = state["messages"][-1]
     calls = getattr(last, "tool_calls", None) or []
     if not calls:
-        return END
+        return "compact"
 
     sends: list[Send] = []
     for call in calls:
@@ -583,6 +604,7 @@ def build_harness_graph(checkpointer=None):
     builder = StateGraph(HarnessState)
 
     builder.add_node("supervisor", supervisor_node)
+    builder.add_node("compact", make_compact_node())
     builder.add_node(
         "faq_worker",
         _make_worker_node("FAQ Policy Specialist", FAQ_WORKER_PROMPT, [search_policies], 2, _fake_faq_llm, 0.0),
@@ -605,10 +627,11 @@ def build_harness_graph(checkpointer=None):
     builder.add_conditional_edges(
         "supervisor",
         route_supervisor,
-        ["faq_worker", "it_worker", "ticket_worker", "booking_worker", "unknown_tool_worker", END],
+        ["faq_worker", "it_worker", "ticket_worker", "booking_worker", "unknown_tool_worker", "compact"],
     )
     for worker in ("faq_worker", "it_worker", "ticket_worker", "booking_worker", "unknown_tool_worker"):
         builder.add_edge(worker, "supervisor")
+    builder.add_edge("compact", END)
 
     return builder.compile(checkpointer=InMemorySaver() if checkpointer is None else checkpointer)
 
@@ -677,4 +700,5 @@ def ask_harness(
         "nodes": executed_nodes,
         "workers_called": workers_called,
         "blocked_by": None,
+        "context_status": get_thread_context_status(compiled, thread_id),
     }

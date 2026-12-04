@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from agentic import AgentName, CompleteOrEscalate, inject_user_context, pop_dialog_state  # noqa: F401
 from booking_tools import BOOKING_TOOLS  # noqa: F401
+from compaction import invoke_llm_with_compaction_guard
 from config import FAKE_LLM, get_llm
 from faq_agent import FAQ_PROMPT
 from it_tools import IT_TOOLS  # noqa: F401
@@ -138,8 +139,17 @@ def make_llm_node(system_prompt: str, tools: list, fake_state_fn):
         if FAKE_LLM:
             return fake_state_fn(state)
         llm = get_llm(temperature=0.3).bind_tools(tools)
-        reply = llm.invoke([SystemMessage(content=system_prompt), *state["messages"]])
-        return {"messages": [reply]}
+        reply, patch = invoke_llm_with_compaction_guard(
+            llm,
+            system_prompt,
+            state,
+            lambda model, msgs: model.invoke(msgs),
+        )
+        out = {"messages": [*(patch.get("messages") or []), reply]}
+        for key in ("summary", "compact_failures", "last_compact_msg_id"):
+            if key in patch:
+                out[key] = patch[key]
+        return out
     return node
 
 

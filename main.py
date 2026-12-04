@@ -6,6 +6,8 @@ Modes:
   python main.py --harness     interactive chat with the PARALLEL harness
                                supervisor (Send() fan-out across workers)
   python main.py --harness-demo scripted parallel fan-out demo end to end
+  python main.py --compact-demo [--harness]
+                               scripted post-turn compaction & safety demo
   python main.py --basic       interactive chat with the A01 keyword chatbot
   python main.py --demo        A01 scripted demo: routing paths + memory proof
   python main.py --research    A02 ReAct demo: multi-expert loop + seatbelt proof
@@ -218,6 +220,8 @@ def print_patch(update: dict, stack: list) -> list:
         stack = apply_stack(stack, update["dialog_state"])
         print(f"    [stack: {' -> '.join(stack) or '(empty)'}]")
     for message in update.get("messages", []):
+        if type(message).__name__ == "RemoveMessage":
+            continue
         calls = getattr(message, "tool_calls", None)
         if calls:
             for call in calls:
@@ -226,6 +230,9 @@ def print_patch(update: dict, stack: list) -> list:
             print(f"    OBSERVE {clip(message.content, 90)}")
         elif message.content:
             print(f"    says: {clip(message.content)}")
+    removed = [m for m in update.get("messages", []) if type(m).__name__ == "RemoveMessage"]
+    if removed or update.get("summary"):
+        print(f"    [compacted: removed {len(removed)} old messages, summary updated]")
     return stack
 
 
@@ -249,6 +256,39 @@ def run_multi_turn(app, text: str, config: dict, stack: list, first: bool) -> li
     return stack
 
 
+def _print_context_status(status: dict) -> None:
+    print(
+        f"  [context: {status['estimated_tokens']:,} / {status['autocompact_tokens']:,} tokens "
+        f"(model {status['model']} @ {status['model_window']:,}), "
+        f"messages={status['message_count']}, turns={status['turn_count']}, "
+        f"has_summary={status['has_summary']}, circuit_open={status['circuit_open']}]"
+    )
+    if status.get("summary_preview"):
+        print(f"  [summary: {status['summary_preview']}]")
+
+
+def _handle_repl_command(text: str, app, thread_id: str) -> bool:
+    """Handle /context and /compact inspection commands inside interactive REPLs."""
+    from compaction import get_thread_context_status, manual_compact_thread
+
+    cmd = text.strip().lower()
+    if cmd == "/context":
+        _print_context_status(get_thread_context_status(app, thread_id))
+        return True
+    if cmd == "/compact":
+        res = manual_compact_thread(app, thread_id)
+        if res["compacted"]:
+            print(
+                f"  [compacted {res['removed_count']} messages: "
+                f"{res['tokens_before']:,} -> {res['tokens_after']:,} tokens]"
+            )
+        else:
+            print(f"  [compaction skipped: {res['reason']}]")
+        _print_context_status(res["context"])
+        return True
+    return False
+
+
 def chat_multi() -> None:
     """The showable one: talk to the real multi-agent system in the terminal."""
     from agentic_graph import build_agentic_graph
@@ -267,6 +307,7 @@ def chat_multi() -> None:
         prior_count = len(existing.get("messages") or [])
         print(f"FPT multi-agent chat - thread {LIVE_THREAD!r}, Ctrl-C to exit")
         print("(Primary Assistant routes to FAQ, IT Support, Ticket, and Booking specialists.)")
+        print("(Commands: /context, /compact)")
         if prior_count:
             print(f"(resumed {prior_count} prior messages from storage)")
         print()
@@ -280,6 +321,8 @@ def chat_multi() -> None:
                 continue
             if text.lower() in ("quit", "exit"):
                 break
+            if _handle_repl_command(text, app, LIVE_THREAD):
+                continue
             stack = run_multi_turn(app, text, config, stack, first)
             first = False
     finally:
@@ -393,6 +436,64 @@ def harness_demo() -> None:
         close_database()
 
 
+def compact_demo(use_harness: bool = False) -> None:
+    """Scripted verification of post-turn auto-compact across multiple turns."""
+    from agentic_graph import build_agentic_graph
+    from compaction import get_thread_context_status
+    from config import AGENT_MAX_CONCURRENCY
+    from db import close_database, get_checkpointer, init_database
+    from harness_graph import build_harness_graph
+
+    prev_trigger = os.environ.get("COMPACT_TRIGGER_TOKENS")
+    prev_keep = os.environ.get("COMPACT_KEEP_RECENT_TURNS")
+    os.environ["COMPACT_TRIGGER_TOKENS"] = "160"
+    os.environ["COMPACT_KEEP_RECENT_TURNS"] = "2"
+    init_database()
+    try:
+        mode = "harness" if use_harness else "baton"
+        thread_id = f"compact-demo-{mode}"
+        app = (build_harness_graph if use_harness else build_agentic_graph)(
+            checkpointer=get_checkpointer()
+        )
+        run_config: dict = {"configurable": {"thread_id": thread_id}, "recursion_limit": 25}
+        if use_harness:
+            run_config["max_concurrency"] = AGENT_MAX_CONCURRENCY
+
+        turns = [
+            "Hi there, I am Dom (dom@fpt.com) checking in for help.",
+            "Open a support ticket for VPN-403 laptop certificate failure.",
+            "What is the WFH policy for employees?",
+            "Also check my support ticket status please.",
+            "Thanks! One more check: what is the annual leave policy?",
+        ]
+        print(f"- post-turn compaction demo ({mode}, trigger=160, keep_recent_turns=2) -")
+        for idx, query in enumerate(turns, start=1):
+            payload: dict = {"messages": [HumanMessage(content=query)]}
+            if idx == 1:
+                payload.update({"conversation_id": thread_id, "user_id": "u-42", "email": "dom@fpt.com"})
+                if use_harness:
+                    payload["wave_count"] = 0
+            print(f"turn {idx}: {query}")
+            nodes = []
+            for chunk in app.stream(payload, run_config, stream_mode="updates"):
+                for node_name, update in chunk.items():
+                    nodes.append(node_name)
+                    if isinstance(update, dict):
+                        print_patch(update, [])
+            print(f"  nodes: {nodes}")
+        _print_context_status(get_thread_context_status(app, thread_id))
+    finally:
+        if prev_trigger is None:
+            os.environ.pop("COMPACT_TRIGGER_TOKENS", None)
+        else:
+            os.environ["COMPACT_TRIGGER_TOKENS"] = prev_trigger
+        if prev_keep is None:
+            os.environ.pop("COMPACT_KEEP_RECENT_TURNS", None)
+        else:
+            os.environ["COMPACT_KEEP_RECENT_TURNS"] = prev_keep
+        close_database()
+
+
 def chat_harness() -> None:
     """Interactive REPL against the parallel Send() supervisor harness."""
     from config import AGENT_MAX_CONCURRENCY
@@ -416,6 +517,7 @@ def chat_harness() -> None:
         prior_count = len(existing.get("messages") or [])
         print(f"FPT parallel harness chat - thread {thread_id!r} (max_concurrency={AGENT_MAX_CONCURRENCY}), Ctrl-C to exit")
         print("(Supervisor fans out independent tasks to FAQ, IT, Ticket, and Booking workers in parallel.)")
+        print("(Commands: /context, /compact)")
         if prior_count:
             print(f"(resumed {prior_count} prior messages from storage)")
         print()
@@ -429,6 +531,8 @@ def chat_harness() -> None:
                 continue
             if text.lower() in ("quit", "exit"):
                 break
+            if _handle_repl_command(text, app, thread_id):
+                continue
             payload: dict = {"messages": [HumanMessage(content=text)]}
             if first:
                 payload.update({
@@ -467,6 +571,8 @@ if __name__ == "__main__":
         multi_demo()
     elif "--harness-demo" in sys.argv:
         harness_demo()
+    elif "--compact-demo" in sys.argv:
+        compact_demo(use_harness="--harness" in sys.argv)
     elif "--faq" in sys.argv:
         idx = sys.argv.index("--faq")
         rest = [arg for arg in sys.argv[idx + 1 :] if not arg.startswith("--")]

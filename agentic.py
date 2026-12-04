@@ -19,7 +19,7 @@ from typing import Annotated, Literal, Optional
 
 from langchain_core.messages import AnyMessage, ToolMessage
 from langgraph.graph import add_messages
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 # The only names the stack may hold. Task 5's routing tools produce these.
 AgentName = Literal["primary_assistant", "ticket_agent", "it_agent", "booking_agent", "faq_agent"]
@@ -58,6 +58,11 @@ class AgenticState(TypedDict):
     conversation_id: str
     user_id: str
     email: Optional[str]
+
+    # compaction fields: rolling memory card + circuit-breaker failure counter
+    summary: NotRequired[str]
+    compact_failures: NotRequired[int]
+    last_compact_msg_id: NotRequired[str]
 
 
 def pop_dialog_state(state: AgenticState) -> dict:
