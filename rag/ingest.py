@@ -218,6 +218,13 @@ def build_vector_store(
                 )
             )
             build_graph_store(chunks, graph_path=resolved_graph_path, use_llm=use_llm_graph)
+    if persist_path.resolve() == CHROMA_DIR.resolve():
+        try:
+            from rag.response_cache import get_response_cache
+
+            get_response_cache().invalidate_lane("faq")
+        except Exception as exc:  # noqa: BLE001 - cache invalidation must not break ingest
+            logger.warning("Failed to invalidate FAQ response cache after ingest: %s", exc)
     return vector_store
 
 

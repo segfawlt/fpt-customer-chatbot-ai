@@ -130,7 +130,7 @@ def multi_demo() -> None:
     from agentic_graph import build_agentic_graph
     from ticket_tools import TICKETS
 
-    app = build_agentic_graph()
+    app = build_agentic_graph(hitl_enabled=False)
     config = {"configurable": {"thread_id": "multi-demo"}}
     context = {
         "conversation_id": "multi-demo",
@@ -236,22 +236,72 @@ def print_patch(update: dict, stack: list) -> list:
     return stack
 
 
+def _resolve_cli_interrupts(app, run_config: dict, stack: list | None = None) -> list:
+    """Prompt the terminal user for HITL approval whenever a sensitive write pauses the graph."""
+    from langgraph.types import Command
+    from hitl import extract_pending_interrupts
+
+    current_stack = list(stack or [])
+    while True:
+        pending = extract_pending_interrupts(app, run_config)
+        if not pending:
+            return current_stack
+        intr = pending[0]
+        print(f"\n  [HITL] {intr.get('summary', 'Approval required')}")
+        try:
+            answer = input("  Approve this action? [y/N]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            answer = "no"
+        decision = "y" if answer.lower() in ("y", "yes", "approve", "confirm") else (answer or "no")
+        for chunk in app.stream(Command(resume=decision), run_config, stream_mode="updates"):
+            for node_name, update in chunk.items():
+                print(f"  node -> {node_name}")
+                if isinstance(update, dict):
+                    current_stack = print_patch(update, current_stack)
+
+
 def run_multi_turn(app, text: str, config: dict, stack: list, first: bool) -> list:
     """One turn: send the line, stream the two-loop machine, print the trace."""
+    import config as app_config
+    from observability import start_trace
+    from rag.guardrails import check_output_guardrail
+
     payload = {"messages": [HumanMessage(content=text)]}
     if first:
         payload.update(LIVE_CONTEXT)   # context fields ride the first turn only
 
-    print(f"you:  {text}")
-    for chunk in app.stream(payload, config, stream_mode="updates"):
-        for node_name, update in chunk.items():
-            print(f"  node -> {node_name}")
-            stack = print_patch(update, stack)
+    thread_id = str((config.get("configurable") or {}).get("thread_id", "multi-cli"))
+    trace, callbacks = start_trace("baton_cli_turn", thread_id=thread_id)
+    run_cfg = dict(config)
+    if callbacks:
+        run_cfg["callbacks"] = callbacks
 
-    values = app.get_state(config).values
+    print(f"you:  {text}")
+    try:
+        for chunk in app.stream(payload, run_cfg, stream_mode="updates"):
+            for node_name, update in chunk.items():
+                print(f"  node -> {node_name}")
+                stack = print_patch(update, stack)
+
+        stack = _resolve_cli_interrupts(app, run_cfg, stack)
+    finally:
+        if trace is not None:
+            trace.flush({"mode": "baton_cli"})
+
+    values = app.get_state(run_cfg).values
     stack = values.get("dialog_state") or []      # authoritative, post-turn
     last = values["messages"][-1]
-    print(f"bot:  {last.content or '(no text answer)'}")
+    reply_text = str(last.content or "")
+    if reply_text and app_config.OUTPUT_GUARDRAILS_ENABLED:
+        reply_text = check_output_guardrail(reply_text).safe_text
+    if app_config.MEMORY_ENABLED:
+        from memory_store import get_memory_store
+        try:
+            get_memory_store().extract_and_save_from_turn(LIVE_CONTEXT["user_id"], text)
+        except Exception:  # noqa: BLE001
+            pass
+    print(f"bot:  {reply_text or '(no text answer)'}")
     print(f"  (board holds {len(values['messages'])} messages)\n")
     return stack
 
@@ -267,9 +317,12 @@ def _print_context_status(status: dict) -> None:
         print(f"  [summary: {status['summary_preview']}]")
 
 
-def _handle_repl_command(text: str, app, thread_id: str) -> bool:
-    """Handle /context and /compact inspection commands inside interactive REPLs."""
+def _handle_repl_command(text: str, app, thread_id: str, user_id: str = "u-42") -> bool:
+    """Handle /context, /compact, /cache, /traces, and /memory commands inside interactive REPLs."""
     from compaction import get_thread_context_status, manual_compact_thread
+    from memory_store import get_memory_store
+    from observability import summarize_traces
+    from rag.response_cache import get_response_cache
 
     cmd = text.strip().lower()
     if cmd == "/context":
@@ -285,6 +338,39 @@ def _handle_repl_command(text: str, app, thread_id: str) -> bool:
         else:
             print(f"  [compaction skipped: {res['reason']}]")
         _print_context_status(res["context"])
+        return True
+    if cmd == "/cache":
+        st = get_response_cache().stats()
+        print(
+            f"  [cache: enabled={st['enabled']}, entries={st['entries']}, "
+            f"hits={st['hits']}, misses={st['misses']}, hit_rate={st['hit_rate']:.1%}, "
+            f"threshold={st['threshold']}, ttl={st['ttl_seconds']}s]"
+        )
+        return True
+    if cmd == "/cache clear":
+        removed = get_response_cache().clear()
+        print(f"  [cache cleared: removed {removed} entries]")
+        return True
+    if cmd == "/traces":
+        st = summarize_traces()
+        print(
+            f"  [traces: count={st['trace_count']}, avg={st['avg_latency_ms']:.1f}ms, "
+            f"p95={st['p95_latency_ms']:.1f}ms, tokens={st['total_tokens']}, "
+            f"error_rate={st['error_rate']:.1%}]"
+        )
+        return True
+    if cmd == "/memory":
+        items = get_memory_store().list_memories(user_id)
+        if not items:
+            print("  [memory: no saved memories]")
+        else:
+            print(f"  [memory: {len(items)} saved]")
+            for item in items:
+                print(f"    - ({item['namespace']}) {item['content']}")
+        return True
+    if cmd == "/memory forget":
+        removed = get_memory_store().forget_user_memories(user_id)
+        print(f"  [memory cleared: removed {removed} memories]")
         return True
     return False
 
@@ -307,7 +393,7 @@ def chat_multi() -> None:
         prior_count = len(existing.get("messages") or [])
         print(f"FPT multi-agent chat - thread {LIVE_THREAD!r}, Ctrl-C to exit")
         print("(Primary Assistant routes to FAQ, IT Support, Ticket, and Booking specialists.)")
-        print("(Commands: /context, /compact)")
+        print("(Commands: /context, /compact, /cache, /cache clear, /traces, /memory, /memory forget)")
         if prior_count:
             print(f"(resumed {prior_count} prior messages from storage)")
         print()
@@ -331,16 +417,32 @@ def chat_multi() -> None:
 
 def run_faq_turn(app, question: str, config: dict) -> None:
     """Run one turn against the standalone FAQ agent and print tool/answer trace."""
+    import config as app_config
+    from observability import start_trace
+    from rag.guardrails import check_output_guardrail
+
     print(f"you:  {question}")
     payload = {"messages": [HumanMessage(content=question)]}
-    for chunk in app.stream(payload, config, stream_mode="updates"):
-        for node_name, update in chunk.items():
-            print(f"  node -> {node_name}")
-            if isinstance(update, dict):
-                print_patch(update, [])
-    values = app.get_state(config).values
+    thread_id = str((config.get("configurable") or {}).get("thread_id", "faq-cli"))
+    trace, callbacks = start_trace("faq_cli_turn", thread_id=thread_id)
+    run_cfg = dict(config)
+    if callbacks:
+        run_cfg["callbacks"] = callbacks
+    try:
+        for chunk in app.stream(payload, run_cfg, stream_mode="updates"):
+            for node_name, update in chunk.items():
+                print(f"  node -> {node_name}")
+                if isinstance(update, dict):
+                    print_patch(update, [])
+    finally:
+        if trace is not None:
+            trace.flush({"mode": "faq_cli"})
+    values = app.get_state(run_cfg).values
     last = values["messages"][-1]
-    print(f"bot:  {last.content or '(no text answer)'}\n")
+    reply_text = str(last.content or "")
+    if reply_text and app_config.OUTPUT_GUARDRAILS_ENABLED:
+        reply_text = check_output_guardrail(reply_text).safe_text
+    print(f"bot:  {reply_text or '(no text answer)'}\n")
 
 
 def chat_faq(initial_question: str | None = None) -> None:
@@ -406,7 +508,7 @@ def harness_demo() -> None:
 
     init_database()
     try:
-        app = build_harness_graph(checkpointer=get_checkpointer())
+        app = build_harness_graph(checkpointer=get_checkpointer(), hitl_enabled=False)
         run_config = {
             "configurable": {"thread_id": "harness-demo"},
             "recursion_limit": 25,
@@ -453,7 +555,8 @@ def compact_demo(use_harness: bool = False) -> None:
         mode = "harness" if use_harness else "baton"
         thread_id = f"compact-demo-{mode}"
         app = (build_harness_graph if use_harness else build_agentic_graph)(
-            checkpointer=get_checkpointer()
+            checkpointer=get_checkpointer(),
+            hitl_enabled=False,
         )
         run_config: dict = {"configurable": {"thread_id": thread_id}, "recursion_limit": 25}
         if use_harness:
@@ -517,7 +620,7 @@ def chat_harness() -> None:
         prior_count = len(existing.get("messages") or [])
         print(f"FPT parallel harness chat - thread {thread_id!r} (max_concurrency={AGENT_MAX_CONCURRENCY}), Ctrl-C to exit")
         print("(Supervisor fans out independent tasks to FAQ, IT, Ticket, and Booking workers in parallel.)")
-        print("(Commands: /context, /compact)")
+        print("(Commands: /context, /compact, /cache, /cache clear, /traces, /memory, /memory forget)")
         if prior_count:
             print(f"(resumed {prior_count} prior messages from storage)")
         print()
@@ -543,13 +646,35 @@ def chat_harness() -> None:
                 })
                 first = False
             print(f"you:  {text}")
-            for chunk in app.stream(payload, run_config, stream_mode="updates"):
-                for node_name, update in chunk.items():
-                    print(f"  node -> {node_name}")
-                    if isinstance(update, dict):
-                        print_patch(update, [])
-            values = app.get_state(run_config).values
-            print(f"bot:  {values['messages'][-1].content or '(no text answer)'}\n")
+            from observability import start_trace
+            from rag.guardrails import check_output_guardrail
+            import config as app_config
+
+            trace, callbacks = start_trace("harness_cli_turn", thread_id=thread_id)
+            turn_cfg = dict(run_config)
+            if callbacks:
+                turn_cfg["callbacks"] = callbacks
+            try:
+                for chunk in app.stream(payload, turn_cfg, stream_mode="updates"):
+                    for node_name, update in chunk.items():
+                        print(f"  node -> {node_name}")
+                        if isinstance(update, dict):
+                            print_patch(update, [])
+                _resolve_cli_interrupts(app, turn_cfg)
+            finally:
+                if trace is not None:
+                    trace.flush({"mode": "harness_cli"})
+            values = app.get_state(turn_cfg).values
+            reply_text = str(values["messages"][-1].content or "")
+            if reply_text and app_config.OUTPUT_GUARDRAILS_ENABLED:
+                reply_text = check_output_guardrail(reply_text).safe_text
+            if app_config.MEMORY_ENABLED:
+                from memory_store import get_memory_store
+                try:
+                    get_memory_store().extract_and_save_from_turn("u-42", text)
+                except Exception:  # noqa: BLE001
+                    pass
+            print(f"bot:  {reply_text or '(no text answer)'}\n")
     finally:
         close_database()
 

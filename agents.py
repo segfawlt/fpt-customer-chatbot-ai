@@ -12,15 +12,23 @@ Strict roadmap tool isolation:
   - FAQ Agent     -> [search_policies] (internal RAG only, no web search)
 """
 
+from typing import Optional
+
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.errors import GraphInterrupt
 from pydantic import BaseModel, Field
 
 from agentic import AgentName, CompleteOrEscalate, inject_user_context, pop_dialog_state  # noqa: F401
 from booking_tools import BOOKING_TOOLS  # noqa: F401
 from compaction import invoke_llm_with_compaction_guard
+import config as app_config
 from config import FAKE_LLM, get_llm
 from faq_agent import FAQ_PROMPT
+from hitl import SENSITIVE_TOOLS, is_hitl_enabled, make_rejection_message, request_tool_approval
 from it_tools import IT_TOOLS  # noqa: F401
+from memory_store import format_memories_for_prompt, get_memory_store
+from rag.guardrails import check_output_guardrail
+from rag.response_cache import compute_corpus_fingerprint, get_response_cache
 from rag.retriever import search_policies  # noqa: F401
 from ticket_tools import TICKET_TOOLS  # noqa: F401
 
@@ -133,18 +141,120 @@ FAQ_SPECIALIST_PROMPT = (
 )
 
 
-def make_llm_node(system_prompt: str, tools: list, fake_state_fn):
+def _extract_cache_query(state, cache_lane: str) -> tuple[str, bool, bool]:
+    """Return (query_text, can_lookup, can_store) for FAQ/IT specialist cache checks."""
+    messages = state.get("messages", [])
+    if not messages:
+        return "", False, False
+
+    turn_start = 0
+    for idx in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[idx], HumanMessage):
+            turn_start = idx
+            break
+
+    turn_msgs = messages[turn_start:]
+    transfer_name = "ToFAQAssistant" if cache_lane == "faq" else "ToITAssistant"
+    search_name = "search_policies" if cache_lane == "faq" else "tavily_web_search"
+    has_searched = False
+    has_transfer = False
+    transfer_req = ""
+
+    for msg in turn_msgs:
+        for call in getattr(msg, "tool_calls", None) or []:
+            cname = call.get("name", "")
+            if cname == search_name:
+                has_searched = True
+            elif cname == transfer_name:
+                has_transfer = True
+                transfer_req = str((call.get("args") or {}).get("request", "")).strip()
+
+    human_text = str(messages[turn_start].content or "").strip() if isinstance(messages[turn_start], HumanMessage) else ""
+    is_follow_up = turn_start > 0 and not has_transfer
+    if is_follow_up:
+        return "", False, False
+
+    query = human_text if (human_text and len(transfer_req) < 12) else (transfer_req or human_text)
+    can_lookup = (not has_searched) and bool(query)
+    can_store = has_searched and bool(query)
+    return query, can_lookup, can_store
+
+
+def _reply_text(msg: AIMessage) -> str:
+    content = getattr(msg, "content", "")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [p.get("text", "") if isinstance(p, dict) else str(p) for p in content]
+        return "\n".join(p for p in parts if p).strip()
+    return str(content or "").strip()
+
+
+def _latest_human_query(state) -> str:
+    for msg in reversed(state.get("messages", [])):
+        if isinstance(msg, HumanMessage):
+            return str(msg.content or "").strip()
+    return ""
+
+
+def make_llm_node(
+    system_prompt: str,
+    tools: list,
+    fake_state_fn,
+    cache_lane: Optional[str] = None,
+    inject_memory: bool = False,
+):
     """Factory for every specialist/primary LLM node."""
     def node(state):
+        cache = get_response_cache()
+        cache_query, can_lookup, can_store = ("", False, False)
+        corpus_fp = compute_corpus_fingerprint() if cache_lane == "faq" else None
+        if cache_lane in ("faq", "it") and (not FAKE_LLM or cache._embeddings is not None):
+            cache_query, can_lookup, can_store = _extract_cache_query(state, cache_lane)
+            if can_lookup:
+                hit = cache.lookup(
+                    cache_query,
+                    lane=cache_lane,
+                    corpus_fingerprint=corpus_fp,
+                )
+                if hit is not None:
+                    return {"messages": [AIMessage(content=hit["answer"])]}
+
         if FAKE_LLM:
             return fake_state_fn(state)
+
+        effective_prompt = system_prompt
+        if inject_memory and app_config.MEMORY_ENABLED and state.get("user_id"):
+            recalled = get_memory_store().recall_memories(
+                str(state["user_id"]),
+                _latest_human_query(state),
+                top_k=3,
+            )
+            mem_block = format_memories_for_prompt(recalled)
+            if mem_block:
+                effective_prompt = f"{system_prompt}\n\n{mem_block}"
+
         llm = get_llm(temperature=0.3).bind_tools(tools)
         reply, patch = invoke_llm_with_compaction_guard(
             llm,
-            system_prompt,
+            effective_prompt,
             state,
             lambda model, msgs: model.invoke(msgs),
         )
+        if cache_lane in ("faq", "it") and can_store and not getattr(reply, "tool_calls", None):
+            text = _reply_text(reply)
+            if text:
+                safe_text = (
+                    check_output_guardrail(text).safe_text
+                    if app_config.OUTPUT_GUARDRAILS_ENABLED
+                    else text
+                )
+                cache.store(
+                    cache_query,
+                    safe_text,
+                    lane=cache_lane,
+                    corpus_fingerprint=corpus_fp,
+                )
         out = {"messages": [*(patch.get("messages") or []), reply]}
         for key in ("summary", "compact_failures", "last_compact_msg_id"):
             if key in patch:
@@ -170,35 +280,74 @@ def create_entry_node(assistant_name: str, agent_name: AgentName):
     return entry_node
 
 
-def make_tool_node_with_fallback(tools: list):
-    """Execute specialist tools with context injection and error-as-observation."""
+def make_tool_node_with_fallback(tools: list, hitl_enabled: Optional[bool] = None):
+    """Execute specialist tools with context injection, two-phase HITL gate, and error-as-observation."""
     tool_map = {t.name: t for t in tools}
 
     def tool_node(state):
         last = state["messages"][-1]
-        results = []
+        prepared: list[dict] = []
+        hitl_on = is_hitl_enabled(hitl_enabled)
+
+        # Phase 1: resolve, validate, and collect all HITL approvals before mutating any state.
         for call in last.tool_calls:
             try:
                 fn = tool_map.get(call["name"])
                 if fn is None:
-                    results.append(ToolMessage(
-                        content=f"TOOL ERROR: unknown tool '{call['name']}'. "
-                        "Pick one of your available tools.",
-                        tool_call_id=call["id"],
-                    ))
+                    prepared.append({
+                        "call_id": call["id"],
+                        "msg": ToolMessage(
+                            content=f"TOOL ERROR: unknown tool '{call['name']}'. "
+                            "Pick one of your available tools.",
+                            tool_call_id=call["id"],
+                        ),
+                    })
                     continue
                 args = inject_user_context(call.get("args", {}), state)
                 schema = getattr(fn, "args_schema", None)
                 allowed_keys = getattr(schema, "model_fields", None)
                 if allowed_keys is not None:
                     args = {k: v for k, v in args.items() if k in allowed_keys}
-                result = fn.invoke(args)
-                results.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
+                if hitl_on and call["name"] in SENSITIVE_TOOLS:
+                    if schema is not None and hasattr(schema, "model_validate"):
+                        schema.model_validate(args)
+                    approved, reason = request_tool_approval(call["name"], args)
+                    if not approved:
+                        prepared.append({
+                            "call_id": call["id"],
+                            "msg": ToolMessage(
+                                content=make_rejection_message(call["name"], reason),
+                                tool_call_id=call["id"],
+                            ),
+                        })
+                        continue
+                prepared.append({"call_id": call["id"], "name": call["name"], "fn": fn, "args": args})
+            except GraphInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 - report, don't crash the graph
+                prepared.append({
+                    "call_id": call["id"],
+                    "msg": ToolMessage(
+                        content=f"TOOL ERROR ({call['name']}): {type(exc).__name__}: {exc}. "
+                        "Fix the arguments and retry.",
+                        tool_call_id=call["id"],
+                    ),
+                })
+
+        # Phase 2: execute validated/approved tools once all interrupts are resolved.
+        results: list[ToolMessage] = []
+        for item in prepared:
+            if "msg" in item:
+                results.append(item["msg"])
+                continue
+            try:
+                result = item["fn"].invoke(item["args"])
+                results.append(ToolMessage(content=str(result), tool_call_id=item["call_id"]))
             except Exception as exc:  # noqa: BLE001 - report, don't crash the graph
                 results.append(ToolMessage(
-                    content=f"TOOL ERROR ({call['name']}): {type(exc).__name__}: {exc}. "
+                    content=f"TOOL ERROR ({item['name']}): {type(exc).__name__}: {exc}. "
                     "Fix the arguments and retry.",
-                    tool_call_id=call["id"],
+                    tool_call_id=item["call_id"],
                 ))
         return {"messages": results}
     return tool_node

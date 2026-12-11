@@ -15,7 +15,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
 import psycopg
 from psycopg_pool import ConnectionPool
-from sqlalchemy import BigInteger, ForeignKey, Integer, String, Text, create_engine, delete, event, func, select
+from sqlalchemy import BigInteger, Float, ForeignKey, Integer, String, Text, create_engine, delete, event, func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -138,6 +138,30 @@ class BookingRow(Base):
             "email": self.email,
             "note": self.note,
             "status": self.status,
+        }
+
+
+class UserMemoryRow(Base):
+    __tablename__ = "user_memories"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    namespace: Mapped[str] = mapped_column(String(32), nullable=False, default="preference")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[float] = mapped_column(Float, nullable=False)
+    last_accessed_at: Mapped[float] = mapped_column(Float, nullable=False)
+    expires_at: Mapped[float] = mapped_column(Float, nullable=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "namespace": self.namespace,
+            "content": self.content,
+            "created_at": self.created_at,
+            "last_accessed_at": self.last_accessed_at,
+            "expires_at": self.expires_at,
         }
 
 

@@ -18,10 +18,11 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from agentic_graph import ask_multi_agent, build_agentic_graph
+from agentic_graph import ask_multi_agent, build_agentic_graph, resume_multi_agent
 from compaction import get_thread_context_status, manual_compact_thread
 from config import AGENT_MAX_CONCURRENCY, MULTI_AGENT_MODE, PROJECT_ROOT, has_api_key
-from harness_graph import ask_harness, build_harness_graph
+from harness_graph import ask_harness, build_harness_graph, resume_harness
+from hitl import extract_pending_interrupts
 from db import (
     ConversationMessageRow,
     ConversationRow,
@@ -34,7 +35,10 @@ from db import (
     init_database,
 )
 from faq_agent import ask_faq, build_faq_agent  # noqa: F401 - kept for backward compatibility
+from memory_store import VALID_NAMESPACES, get_memory_store
+from observability import summarize_traces
 from rag.eval_runner import ensure_ingested
+from rag.response_cache import get_response_cache
 
 UI_DIR = PROJECT_ROOT.parent / "roadmap-docs" / "chat-platform"
 
@@ -101,43 +105,91 @@ def _resolve_session(request: Request) -> tuple[str, str]:
     return "u-42", "employee@fpt.com"
 
 
-async def _ask_with_retry(
-    message: str,
-    thread_id: str,
-    user_id: str = "u-42",
-    email: str = "employee@fpt.com",
-) -> str:
-    """Run the configured multi-agent graph in a worker thread with one backoff retry on 429 limits."""
-    use_harness = get_multi_agent_mode() == "harness"
+async def _run_graph_with_retry(fn, error_prefix: str) -> dict:
+    """Run an ask or resume function in a worker thread with one 2s backoff retry on 429."""
     for attempt in range(2):
         try:
-            if use_harness:
-                res = await asyncio.to_thread(
-                    ask_harness,
-                    message,
-                    app=get_harness_agent(),
-                    thread_id=thread_id,
-                    user_id=user_id,
-                    email=email,
-                    max_concurrency=AGENT_MAX_CONCURRENCY,
-                )
-            else:
-                res = await asyncio.to_thread(
-                    ask_multi_agent,
-                    message,
-                    app=get_multi_agent(),
-                    thread_id=thread_id,
-                    user_id=user_id,
-                    email=email,
-                )
-            return res["answer"] or "No answer was generated."
+            res = await asyncio.to_thread(fn)
+            return {
+                "answer": res.get("answer") or "No answer was generated.",
+                "interrupted": bool(res.get("interrupted")),
+                "pending_approvals": list(res.get("pending_approvals") or []),
+            }
         except Exception as exc:  # noqa: BLE001 - surface error cleanly in UI
             err_text = f"{type(exc).__name__}: {exc}"
             if attempt == 0 and ("429" in err_text or "ratelimit" in err_text.lower()):
                 await asyncio.sleep(2.0)
                 continue
-            return f"Could not generate an answer ({err_text}). Please try again."
-    return "Could not generate an answer. Please try again."
+            return {
+                "answer": f"{error_prefix} ({err_text}). Please try again.",
+                "interrupted": False,
+                "pending_approvals": [],
+            }
+    return {
+        "answer": f"{error_prefix}. Please try again.",
+        "interrupted": False,
+        "pending_approvals": [],
+    }
+
+
+async def _ask_with_retry(
+    message: str,
+    thread_id: str,
+    user_id: str = "u-42",
+    email: str = "employee@fpt.com",
+    on_event=None,
+) -> dict:
+    """Run the configured multi-agent graph with one backoff retry on 429 limits."""
+    use_harness = get_multi_agent_mode() == "harness"
+    if use_harness:
+        return await _run_graph_with_retry(
+            lambda: ask_harness(
+                message,
+                app=get_harness_agent(),
+                thread_id=thread_id,
+                user_id=user_id,
+                email=email,
+                max_concurrency=AGENT_MAX_CONCURRENCY,
+                on_event=on_event,
+            ),
+            "Could not generate an answer",
+        )
+    return await _run_graph_with_retry(
+        lambda: ask_multi_agent(
+            message,
+            app=get_multi_agent(),
+            thread_id=thread_id,
+            user_id=user_id,
+            email=email,
+            on_event=on_event,
+        ),
+        "Could not generate an answer",
+    )
+
+
+async def _resume_with_retry(decision, thread_id: str, on_event=None) -> dict:
+    """Resume an interrupted multi-agent thread with one backoff retry on 429 limits."""
+    use_harness = get_multi_agent_mode() == "harness"
+    if use_harness:
+        return await _run_graph_with_retry(
+            lambda: resume_harness(
+                decision,
+                app=get_harness_agent(),
+                thread_id=thread_id,
+                max_concurrency=AGENT_MAX_CONCURRENCY,
+                on_event=on_event,
+            ),
+            "Could not resume action",
+        )
+    return await _run_graph_with_retry(
+        lambda: resume_multi_agent(
+            decision,
+            app=get_multi_agent(),
+            thread_id=thread_id,
+            on_event=on_event,
+        ),
+        "Could not resume action",
+    )
 
 
 async def _json_body(request: Request) -> dict | None:
@@ -227,6 +279,13 @@ async def list_conversations(request: Request) -> JSONResponse:
     return JSONResponse(items)
 
 
+def _pending_interrupt_for_thread(conv_id: str) -> list[dict]:
+    graph = HARNESS_AGENT if get_multi_agent_mode() == "harness" else MULTI_AGENT
+    if graph is None:
+        return []
+    return extract_pending_interrupts(graph, {"configurable": {"thread_id": conv_id}})
+
+
 async def get_conversation(request: Request) -> JSONResponse:
     conv_id = request.path_params["conv_id"]
 
@@ -240,11 +299,13 @@ async def get_conversation(request: Request) -> JSONResponse:
                 .where(ConversationMessageRow.conversation_id == conv_id)
                 .order_by(ConversationMessageRow.id.asc())
             ).all()
+            pending = _pending_interrupt_for_thread(conv_id)
             return {
                 "id": conv.id,
                 "title": conv.title,
                 "created_at": conv.created_at,
                 "messages": [{"role": m.role, "content": m.content, "ts": m.ts} for m in msgs],
+                "pending_interrupt": pending[0] if pending else None,
             }
 
     conv = await asyncio.to_thread(_fetch)
@@ -333,7 +394,13 @@ def _save_user_message(conv_id: str, message: str, user_email: str) -> None:
 def _save_assistant_message(conv_id: str, answer: str) -> None:
     with get_session() as db:
         if db.get(ConversationRow, conv_id) is None:
-            return
+            db.add(ConversationRow(
+                id=conv_id,
+                title=conv_id[:36],
+                user_email="employee@fpt.com",
+                created_at=datetime.now(timezone.utc).isoformat(),
+            ))
+            db.flush()
         db.add(ConversationMessageRow(
             conversation_id=conv_id,
             role="assistant",
@@ -341,6 +408,64 @@ def _save_assistant_message(conv_id: str, answer: str) -> None:
             ts=int(time.time() * 1000),
         ))
         db.commit()
+
+
+def _sse_response(generator) -> StreamingResponse:
+    return StreamingResponse(
+        generator,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _stream_graph_turn(conv_id: str, runner) -> StreamingResponse:
+    """Stream an ask or resume graph turn as SSE frames (live trace, interrupt, or text tokens)."""
+    async def event_stream():
+        yield f"data: {json.dumps({'conversation_id': conv_id, 'content': ''})}\n\n"
+        queue: asyncio.Queue = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def push_event(ev: dict) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, ("trace", ev))
+
+        async def run_task() -> dict:
+            try:
+                return await runner(push_event)
+            finally:
+                queue.put_nowait(("done", None))
+
+        task = asyncio.create_task(run_task())
+        try:
+            while True:
+                kind, payload = await queue.get()
+                if kind == "done":
+                    break
+                if kind == "trace":
+                    yield f"data: {json.dumps({'conversation_id': conv_id, 'trace': payload})}\n\n"
+            res = await task
+        finally:
+            if not task.done():
+                task.cancel()
+        if res.get("interrupted"):
+            intr = (res.get("pending_approvals") or [{}])[0]
+            yield f"data: {json.dumps({'conversation_id': conv_id, 'interrupt': intr})}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+
+        answer = res["answer"]
+        await asyncio.to_thread(_save_assistant_message, conv_id, answer)
+
+        tokens = re.findall(r"\S+\s*", answer) or [answer]
+        for i in range(0, len(tokens), 3):
+            piece = "".join(tokens[i : i + 3])
+            yield f"data: {json.dumps({'conversation_id': conv_id, 'content': piece})}\n\n"
+            await asyncio.sleep(0.012)
+        ctx = await asyncio.to_thread(_safe_context_status, conv_id)
+        if ctx is not None:
+            yield f"data: {json.dumps({'conversation_id': conv_id, 'context': ctx})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return _sse_response(event_stream())
 
 
 async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
@@ -352,6 +477,58 @@ async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
         return JSONResponse({"detail": "Message cannot be empty."}, status_code=400)
 
     conv_id = payload.get("conversation_id")
+    if message.lower() in ("/memory", "/memory forget"):
+        user_id, _ = await asyncio.to_thread(_resolve_session, request)
+
+        async def memory_stream():
+            store = get_memory_store()
+            if message.lower() == "/memory forget":
+                removed = await asyncio.to_thread(store.forget_user_memories, user_id)
+                summary_text = f"Forgot {removed} saved cross-thread memories for {user_id}."
+            else:
+                items = await asyncio.to_thread(store.list_memories, user_id)
+                if not items:
+                    summary_text = "No cross-thread memories saved yet."
+                else:
+                    lines = [f"Saved memories ({len(items)}):"]
+                    lines.extend(f"- [{m['namespace']}] {m['content']}" for m in items)
+                    summary_text = "\n".join(lines)
+            yield f"data: {json.dumps({'conversation_id': conv_id, 'content': summary_text})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return _sse_response(memory_stream())
+
+    if message.lower() == "/traces":
+        async def traces_stream():
+            st = await asyncio.to_thread(summarize_traces)
+            summary_text = (
+                f"Traces: count={st['trace_count']}, avg_latency={st['avg_latency_ms']:.1f}ms, "
+                f"p95={st['p95_latency_ms']:.1f}ms, tokens={st['total_tokens']}, "
+                f"error_rate={st['error_rate']:.1%}."
+            )
+            yield f"data: {json.dumps({'conversation_id': conv_id, 'content': summary_text})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return _sse_response(traces_stream())
+
+    if message.lower() in ("/cache", "/cache clear"):
+        async def cache_stream():
+            cache = get_response_cache()
+            if message.lower() == "/cache clear":
+                removed = await asyncio.to_thread(cache.clear)
+                summary_text = f"Cleared semantic response cache ({removed} entries removed)."
+            else:
+                st = await asyncio.to_thread(cache.stats)
+                summary_text = (
+                    f"Response cache: enabled={st['enabled']}, entries={st['entries']}, "
+                    f"hits={st['hits']}, misses={st['misses']}, hit_rate={st['hit_rate']:.1%}, "
+                    f"threshold={st['threshold']}."
+                )
+            yield f"data: {json.dumps({'conversation_id': conv_id, 'content': summary_text})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return _sse_response(cache_stream())
+
     if message.lower() == "/compact":
         if not conv_id:
             async def no_conv_stream():
@@ -359,11 +536,7 @@ async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
                 yield f"data: {json.dumps({'conversation_id': None, 'content': msg_text})}\n\n"
                 yield "data: [DONE]\n\n"
 
-            return StreamingResponse(
-                no_conv_stream(),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
+            return _sse_response(no_conv_stream())
 
         async def compact_stream():
             res = await asyncio.to_thread(manual_compact_thread, _get_active_graph(), conv_id)
@@ -377,36 +550,99 @@ async def chat_stream(request: Request) -> StreamingResponse | JSONResponse:
             yield f"data: {json.dumps({'conversation_id': conv_id, 'content': summary_text, 'context': res['context']})}\n\n"
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(
-            compact_stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        return _sse_response(compact_stream())
+
+    if conv_id and await asyncio.to_thread(_pending_interrupt_for_thread, conv_id):
+        return JSONResponse(
+            {"detail": "Pending approval must be resolved before sending a new message."},
+            status_code=409,
         )
 
     conv_id = conv_id or uuid.uuid4().hex[:12]
     user_id, user_email = await asyncio.to_thread(_resolve_session, request)
     await asyncio.to_thread(_save_user_message, conv_id, message, user_email)
-
-    async def event_stream():
-        yield f"data: {json.dumps({'conversation_id': conv_id, 'content': ''})}\n\n"
-        answer = await _ask_with_retry(message, conv_id, user_id=user_id, email=user_email)
-        await asyncio.to_thread(_save_assistant_message, conv_id, answer)
-
-        tokens = re.findall(r"\S+\s*", answer) or [answer]
-        for i in range(0, len(tokens), 3):
-            piece = "".join(tokens[i : i + 3])
-            yield f"data: {json.dumps({'conversation_id': conv_id, 'content': piece})}\n\n"
-            await asyncio.sleep(0.012)
-        ctx = await asyncio.to_thread(_safe_context_status, conv_id)
-        if ctx is not None:
-            yield f"data: {json.dumps({'conversation_id': conv_id, 'context': ctx})}\n\n"
-        yield "data: [DONE]\n\n"
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    return _stream_graph_turn(
+        conv_id,
+        lambda on_event: _ask_with_retry(message, conv_id, user_id=user_id, email=user_email, on_event=on_event),
     )
+
+
+async def confirm_conversation_action(request: Request) -> StreamingResponse | JSONResponse:
+    conv_id = request.path_params["conv_id"]
+    payload = await _json_body(request)
+    if payload is None:
+        return JSONResponse({"detail": "Invalid JSON body."}, status_code=400)
+    if not await asyncio.to_thread(_thread_exists, conv_id):
+        return JSONResponse({"detail": "Conversation not found."}, status_code=404)
+    if not await asyncio.to_thread(_pending_interrupt_for_thread, conv_id):
+        return JSONResponse({"detail": "No pending approval for this conversation."}, status_code=409)
+
+    if "decision" in payload:
+        decision = payload["decision"]
+    else:
+        decision = {
+            "approved": bool(payload.get("approved")),
+            "reason": str(payload.get("reason") or "").strip(),
+        }
+
+    return _stream_graph_turn(
+        conv_id,
+        lambda on_event: _resume_with_retry(decision, conv_id, on_event=on_event),
+    )
+
+
+async def cache_stats(_request: Request) -> JSONResponse:
+    stats = await asyncio.to_thread(get_response_cache().stats)
+    return JSONResponse(stats)
+
+
+async def cache_clear(_request: Request) -> JSONResponse:
+    removed = await asyncio.to_thread(get_response_cache().clear)
+    return JSONResponse({"ok": True, "removed": removed})
+
+
+async def traces_summary(_request: Request) -> JSONResponse:
+    summary = await asyncio.to_thread(summarize_traces)
+    return JSONResponse(summary)
+
+
+async def list_memories(request: Request) -> JSONResponse:
+    user_id, _ = await asyncio.to_thread(_resolve_session, request)
+    items = await asyncio.to_thread(get_memory_store().list_memories, user_id)
+    return JSONResponse({"user_id": user_id, "memories": items})
+
+
+async def add_memory(request: Request) -> JSONResponse:
+    payload = await _json_body(request)
+    if payload is None:
+        return JSONResponse({"detail": "Invalid JSON body."}, status_code=400)
+    content = str(payload.get("content", "")).strip()
+    namespace = str(payload.get("namespace", "preference")).strip().lower()
+    if not content:
+        return JSONResponse({"detail": "Memory content is required."}, status_code=400)
+    if namespace not in VALID_NAMESPACES:
+        return JSONResponse({"detail": f"Invalid namespace (use {', '.join(VALID_NAMESPACES)})."}, status_code=400)
+
+    user_id, _ = await asyncio.to_thread(_resolve_session, request)
+    saved = await asyncio.to_thread(get_memory_store().save_memory, user_id, content, namespace)
+    if saved is None:
+        return JSONResponse({"detail": "Memory rejected by safety or secret guardrails."}, status_code=400)
+    return JSONResponse(saved)
+
+
+async def delete_single_memory(request: Request) -> JSONResponse:
+    memory_id = request.path_params["memory_id"]
+    user_id, _ = await asyncio.to_thread(_resolve_session, request)
+    deleted = await asyncio.to_thread(get_memory_store().delete_memory, user_id, memory_id)
+    if not deleted:
+        return JSONResponse({"detail": "Memory not found."}, status_code=404)
+    return JSONResponse({"ok": True})
+
+
+async def forget_memories(request: Request) -> JSONResponse:
+    user_id, _ = await asyncio.to_thread(_resolve_session, request)
+    removed = await asyncio.to_thread(get_memory_store().forget_user_memories, user_id)
+    return JSONResponse({"ok": True, "removed": removed})
 
 
 @asynccontextmanager
@@ -441,6 +677,14 @@ def create_app() -> Starlette:
         Route("/backend-api/conversation/{conv_id}", delete_conversation, methods=["DELETE"]),
         Route("/backend-api/conversation/{conv_id}/context", get_conversation_context, methods=["GET"]),
         Route("/backend-api/conversation/{conv_id}/compact", compact_conversation, methods=["POST"]),
+        Route("/backend-api/conversation/{conv_id}/confirm", confirm_conversation_action, methods=["POST"]),
+        Route("/backend-api/cache/stats", cache_stats, methods=["GET"]),
+        Route("/backend-api/cache/clear", cache_clear, methods=["POST"]),
+        Route("/backend-api/traces/summary", traces_summary, methods=["GET"]),
+        Route("/backend-api/memories", list_memories, methods=["GET"]),
+        Route("/backend-api/memories", add_memory, methods=["POST"]),
+        Route("/backend-api/memories", forget_memories, methods=["DELETE"]),
+        Route("/backend-api/memories/{memory_id}", delete_single_memory, methods=["DELETE"]),
         Route("/backend-api/f/conversation", chat_stream, methods=["POST"]),
         Mount("/", _NoCacheStaticFiles(directory=str(UI_DIR), html=True), name="ui"),
     ]

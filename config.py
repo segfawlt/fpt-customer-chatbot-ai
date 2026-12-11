@@ -22,6 +22,8 @@ CHROMA_DIR = PROJECT_ROOT / "storage" / "chroma"
 MEDIA_CACHE_DIR = PROJECT_ROOT / "storage" / "media_cache"
 GRAPH_PATH = PROJECT_ROOT / "storage" / "graph.json"
 GRAPH_CACHE_DIR = PROJECT_ROOT / "storage" / "graph_cache"
+RESPONSE_CACHE_PATH = PROJECT_ROOT / "storage" / "response_cache.json"
+TRACES_PATH = PROJECT_ROOT / "storage" / "traces.jsonl"
 
 load_dotenv(PROJECT_ROOT / ".env")
 
@@ -30,11 +32,12 @@ _EOL_EMBEDDING_FALLBACKS = {
 }
 
 BASE_URL = os.getenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
-CHATBOT_MODEL = os.getenv("CHATBOT_MODEL", "~recursive/flint-latest:free")
+CHATBOT_MODEL = os.getenv("CHATBOT_MODEL", "meta/muse-ember-1.1:free")
 DEFAULT_MODEL_CONTEXT_WINDOW = 262_144
 
 # Per-model context window sizes so auto-compact scales safely per provider slug.
 MODEL_CONTEXT_WINDOWS: dict[str, int] = {
+    "meta/muse-ember-1.1:free": 262_144,
     "~recursive/flint-latest:free": 262_144,
     "liquid/lfm-3-1.7b:free": 32_768,
     "openai/gpt-4o-mini": 128_000,
@@ -92,6 +95,23 @@ DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
 # Parallel harness settings: cap concurrent worker branches to respect free-tier rate limits.
 AGENT_MAX_CONCURRENCY = max(1, int(os.getenv("AGENT_MAX_CONCURRENCY", "2")))
 MULTI_AGENT_MODE = os.getenv("MULTI_AGENT_MODE", "baton").strip().lower()
+
+# HITL & semantic response cache settings.
+HITL_ENABLED = os.getenv("HITL_ENABLED", "1").lower() in ("1", "true", "yes")
+RESPONSE_CACHE_ENABLED = os.getenv("RESPONSE_CACHE_ENABLED", "1").lower() in ("1", "true", "yes")
+RESPONSE_CACHE_THRESHOLD = float(os.getenv("RESPONSE_CACHE_THRESHOLD", "0.85"))
+RESPONSE_CACHE_TTL_SECONDS = int(os.getenv("RESPONSE_CACHE_TTL_SECONDS", "86400"))
+
+# LLMOps observability & output guardrails settings.
+TRACING_ENABLED = os.getenv("TRACING_ENABLED", "1").lower() in ("1", "true", "yes")
+TRACE_SAMPLE_RATE = max(0.0, min(1.0, float(os.getenv("TRACE_SAMPLE_RATE", "1.0"))))
+OUTPUT_GUARDRAILS_ENABLED = os.getenv("OUTPUT_GUARDRAILS_ENABLED", "1").lower() in ("1", "true", "yes")
+
+# Cross-thread user memory settings.
+MEMORY_ENABLED = os.getenv("MEMORY_ENABLED", "1").lower() in ("1", "true", "yes")
+MEMORY_DEDUPE_THRESHOLD = float(os.getenv("MEMORY_DEDUPE_THRESHOLD", "0.85"))
+MEMORY_TTL_DAYS = max(1, int(os.getenv("MEMORY_TTL_DAYS", "90")))
+MEMORY_DECAY_HALF_LIFE_DAYS = max(1.0, float(os.getenv("MEMORY_DECAY_HALF_LIFE_DAYS", "30.0")))
 
 # Offline mode: FAKE_LLM=1 makes chatbot_node return canned replies, so the
 # whole machine (routing, memory) runs without any API key or spent tokens.

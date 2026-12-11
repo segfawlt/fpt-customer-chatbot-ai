@@ -18,8 +18,9 @@ from typing import Annotated, Callable, Optional
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph, add_messages
-from langgraph.types import Send
+from langgraph.types import Command, Send
 from pydantic import BaseModel, Field
 from typing_extensions import NotRequired, TypedDict
 
@@ -29,8 +30,18 @@ from booking_tools import BOOKING_TOOLS
 from compaction import get_thread_context_status, invoke_llm_with_compaction_guard, make_compact_node
 from config import AGENT_MAX_CONCURRENCY, get_llm
 from faq_agent import FAQ_PROMPT
+from hitl import (
+    SENSITIVE_TOOLS,
+    extract_pending_interrupts,
+    is_hitl_enabled,
+    make_rejection_message,
+    request_tool_approval,
+)
 from it_tools import IT_TOOLS
-from rag.guardrails import check_input_guardrail
+from memory_store import format_memories_for_prompt, get_memory_store
+from observability import extract_stream_events, start_trace
+from rag.guardrails import check_input_guardrail, check_output_guardrail
+from rag.response_cache import compute_corpus_fingerprint, get_response_cache
 from rag.retriever import search_policies
 from ticket_tools import TICKET_TOOLS
 
@@ -44,6 +55,18 @@ _RETRYABLE_TOKENS = ("429", "ratelimit", "rate limit", "502", "503", "timeout")
 # State & worker payload contracts
 # ----------------------------------------------------------------------
 
+def _merge_pending_writes(left: Optional[list[dict]], right) -> list[dict]:
+    """Reducer accumulating deferred sensitive writes across parallel Send() workers."""
+    if right == "clear":
+        return []
+    base = list(left or [])
+    if not right:
+        return base
+    if isinstance(right, list):
+        return [*base, *right]
+    return [*base, right]
+
+
 class HarnessState(TypedDict):
     """Root whiteboard owned by the supervisor and persisted by the checkpointer."""
 
@@ -52,6 +75,7 @@ class HarnessState(TypedDict):
     user_id: str
     email: Optional[str]
     wave_count: int
+    pending_writes: Annotated[list[dict], _merge_pending_writes]
     summary: NotRequired[str]
     compact_failures: NotRequired[int]
     last_compact_msg_id: NotRequired[str]
@@ -221,9 +245,16 @@ def _invoke_llm_with_retry(llm, messages: list[AnyMessage], max_retries: int = 2
     raise last_exc  # pragma: no cover
 
 
-def _execute_tool_calls(tool_calls: list[dict], tool_map: dict, state_ctx: dict) -> list[ToolMessage]:
-    """Run tool calls with user-context injection and error-as-observation isolation."""
+def _execute_tool_calls(
+    tool_calls: list[dict],
+    tool_map: dict,
+    state_ctx: dict,
+    hitl_enabled: Optional[bool] = None,
+    deferred_writes: Optional[list[dict]] = None,
+) -> tuple[list[ToolMessage], bool]:
+    """Run tool calls with context injection, optional write deferral, and error-as-observation."""
     results: list[ToolMessage] = []
+    queued_any = False
     for call in tool_calls:
         try:
             fn = tool_map.get(call["name"])
@@ -238,14 +269,30 @@ def _execute_tool_calls(tool_calls: list[dict], tool_map: dict, state_ctx: dict)
             allowed_keys = getattr(schema, "model_fields", None)
             if allowed_keys is not None:
                 args = {k: v for k, v in args.items() if k in allowed_keys}
+            if (
+                deferred_writes is not None
+                and is_hitl_enabled(hitl_enabled)
+                and call["name"] in SENSITIVE_TOOLS
+            ):
+                if schema is not None and hasattr(schema, "model_validate"):
+                    schema.model_validate(args)
+                deferred_writes.append({"tool_name": call["name"], "args": args})
+                queued_any = True
+                results.append(ToolMessage(
+                    content=f"QUEUED_FOR_APPROVAL: '{call['name']}' is waiting for human confirmation.",
+                    tool_call_id=call["id"],
+                ))
+                continue
             output = fn.invoke(args)
             results.append(ToolMessage(content=str(output), tool_call_id=call["id"]))
+        except GraphInterrupt:
+            raise
         except Exception as exc:  # noqa: BLE001 - keep errors inside worker observation
             results.append(ToolMessage(
                 content=f"TOOL ERROR ({call['name']}): {type(exc).__name__}: {exc}.",
                 tool_call_id=call["id"],
             ))
-    return results
+    return results, queued_any
 
 
 def _run_isolated_worker(
@@ -255,8 +302,13 @@ def _run_isolated_worker(
     max_tool_calls: int,
     fake_llm_fn: Callable[[list[AnyMessage], str], AIMessage],
     temperature: float = 0.0,
-) -> str:
-    """Execute a stateless ReAct worker over a fresh task-only scratchpad."""
+    hitl_enabled: Optional[bool] = None,
+    deferred_writes: Optional[list[dict]] = None,
+) -> tuple[str, bool, list[str]]:
+    """Execute a stateless ReAct worker over a fresh task-only scratchpad.
+
+    Returns (summary_text, used_valid_tool, prior_observations).
+    """
     messages: list[AnyMessage] = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=task_input["task"]),
@@ -268,7 +320,9 @@ def _run_isolated_worker(
     }
 
     tool_calls_used = 0
-    # Bound iterations strictly so a worker always returns a concise answer.
+    used_valid_tool = False
+    prior_observations: list[str] = []
+
     for _ in range(max_tool_calls + 1):
         if config.FAKE_LLM:
             reply = fake_llm_fn(messages, task_input["task"])
@@ -279,7 +333,7 @@ def _run_isolated_worker(
 
         calls = getattr(reply, "tool_calls", None) or []
         if not calls:
-            return _extract_text(reply.content) or "Completed with no details."
+            return _extract_text(reply.content) or "Completed with no details.", used_valid_tool, prior_observations
 
         if tool_calls_used + len(calls) > max_tool_calls:
             # Budget reached: synthesize from observations gathered so far without tools.
@@ -288,17 +342,31 @@ def _run_isolated_worker(
                     (_extract_text(m.content) for m in reversed(messages) if isinstance(m, ToolMessage)),
                     "",
                 )
-                return last_obs or "Worker tool budget reached."
+                return last_obs or "Worker tool budget reached.", False, prior_observations
             synth = _invoke_llm_with_retry(
                 get_llm(temperature=temperature),
                 [*messages, HumanMessage(content="Summarize your findings concisely without calling more tools.")],
             )
-            return _extract_text(synth.content) or "Worker tool budget reached."
+            return _extract_text(synth.content) or "Worker tool budget reached.", False, prior_observations
 
         tool_calls_used += len(calls)
-        messages.extend(_execute_tool_calls(calls, tool_map, state_ctx))
+        tool_msgs, queued_any = _execute_tool_calls(
+            calls,
+            tool_map,
+            state_ctx,
+            hitl_enabled=hitl_enabled,
+            deferred_writes=deferred_writes,
+        )
+        for tm in tool_msgs:
+            text = _extract_text(tm.content)
+            if not text.startswith("TOOL ERROR") and not text.startswith("QUEUED_FOR_APPROVAL"):
+                used_valid_tool = True
+                prior_observations.append(text)
+        messages.extend(tool_msgs)
+        if queued_any:
+            return "Queued for human approval.", used_valid_tool, prior_observations
 
-    return "Worker finished without producing a final summary."
+    return "Worker finished without producing a final summary.", False, prior_observations
 
 
 def _make_worker_node(
@@ -308,19 +376,68 @@ def _make_worker_node(
     max_tool_calls: int,
     fake_llm_fn: Callable[[list[AnyMessage], str], AIMessage],
     temperature: float = 0.0,
+    cache_lane: Optional[str] = None,
+    hitl_enabled: Optional[bool] = None,
 ):
-    """Build a graph worker node that catches errors and emits one ToolMessage."""
+    """Build a graph worker node with optional response cache and HITL write deferral."""
     def worker_node(task_input: WorkerTaskInput) -> dict:
+        deferred_writes: list[dict] = []
+        corpus_fp = compute_corpus_fingerprint() if cache_lane == "faq" else None
+        if cache_lane in ("faq", "it"):
+            hit = get_response_cache().lookup(
+                task_input["task"],
+                lane=cache_lane,
+                corpus_fingerprint=corpus_fp,
+            )
+            if hit is not None:
+                return {
+                    "messages": [
+                        ToolMessage(
+                            content=f"[{title}]\n{hit['answer']}",
+                            tool_call_id=task_input["tool_call_id"],
+                            name=task_input["tool_name"],
+                        )
+                    ]
+                }
+
         try:
-            summary = _run_isolated_worker(
+            summary, used_valid_tool, prior_obs = _run_isolated_worker(
                 task_input=task_input,
                 system_prompt=system_prompt,
                 tools=tools,
                 max_tool_calls=max_tool_calls,
                 fake_llm_fn=fake_llm_fn,
                 temperature=temperature,
+                hitl_enabled=hitl_enabled,
+                deferred_writes=deferred_writes,
             )
+            if deferred_writes:
+                queued = [
+                    {
+                        **item,
+                        "title": title,
+                        "worker_tool_call_id": task_input["tool_call_id"],
+                        "worker_tool_name": task_input["tool_name"],
+                        "prior_observations": prior_obs if idx == 0 else [],
+                    }
+                    for idx, item in enumerate(deferred_writes)
+                ]
+                return {"pending_writes": queued}
+            if cache_lane in ("faq", "it") and used_valid_tool:
+                safe_summary = (
+                    check_output_guardrail(summary).safe_text
+                    if config.OUTPUT_GUARDRAILS_ENABLED
+                    else summary
+                )
+                get_response_cache().store(
+                    task_input["task"],
+                    safe_summary,
+                    lane=cache_lane,
+                    corpus_fingerprint=corpus_fp,
+                )
             content = f"[{title}]\n{summary}"
+        except GraphInterrupt:
+            raise
         except Exception as exc:  # noqa: BLE001 - isolate worker failure from parallel siblings
             logger.warning("Worker %s failed: %s: %s", title, type(exc).__name__, exc)
             content = f"[{title} ERROR]\n{type(exc).__name__}: {exc}"
@@ -541,6 +658,16 @@ def supervisor_node(state: HarnessState) -> dict:
 
     wave_count = int(state.get("wave_count") or 0)
     prompt = _build_supervisor_prompt()
+    if config.MEMORY_ENABLED and state.get("user_id"):
+        latest_q = ""
+        for msg in reversed(state.get("messages", [])):
+            if isinstance(msg, HumanMessage):
+                latest_q = _extract_text(msg.content)
+                break
+        recalled = get_memory_store().recall_memories(str(state["user_id"]), latest_q, top_k=3)
+        mem_block = format_memories_for_prompt(recalled)
+        if mem_block:
+            prompt = f"{prompt}\n\n{mem_block}"
 
     if wave_count >= MAX_SUPERVISOR_WAVES:
         reply, patch = invoke_llm_with_compaction_guard(
@@ -599,27 +726,83 @@ def route_supervisor(state: HarnessState):
     return sends
 
 
-def build_harness_graph(checkpointer=None):
+_APPROVAL_TOOL_MAP = {t.name: t for t in [*TICKET_TOOLS, *BOOKING_TOOLS]}
+
+
+def approval_gate_node(state: HarnessState) -> dict:
+    """LLM-free HITL gate executing or rejecting queued worker writes after human confirmation.
+
+    Collects all human decisions before running any write so multi-item resume replays
+    never execute an already-approved database write twice, and groups outputs into one
+    ToolMessage per delegation call.
+    """
+    pending = list(state.get("pending_writes") or [])
+    if not pending:
+        return {}
+
+    decisions = [
+        request_tool_approval(item["tool_name"], item["args"])
+        for item in pending
+    ]
+
+    grouped: dict[str, dict] = {}
+    for item, (approved, reason) in zip(pending, decisions):
+        call_id = item["worker_tool_call_id"]
+        group = grouped.setdefault(
+            call_id,
+            {
+                "title": item.get("title", "Specialist"),
+                "worker_tool_name": item["worker_tool_name"],
+                "parts": list(item.get("prior_observations") or []),
+            },
+        )
+        tool_name = item["tool_name"]
+        if not approved:
+            group["parts"].append(make_rejection_message(tool_name, reason))
+        else:
+            fn = _APPROVAL_TOOL_MAP.get(tool_name)
+            if fn is None:
+                group["parts"].append(f"TOOL ERROR: unknown tool '{tool_name}'.")
+            else:
+                try:
+                    group["parts"].append(str(fn.invoke(item["args"])))
+                except Exception as exc:  # noqa: BLE001 - keep error as observation
+                    group["parts"].append(f"TOOL ERROR ({tool_name}): {type(exc).__name__}: {exc}.")
+
+    out_msgs = [
+        ToolMessage(
+            content=f"[{group['title']}]\n" + "\n\n".join(group["parts"]),
+            tool_call_id=call_id,
+            name=group["worker_tool_name"],
+        )
+        for call_id, group in grouped.items()
+    ]
+
+    return {"messages": out_msgs, "pending_writes": "clear"}
+
+
+def build_harness_graph(checkpointer=None, hitl_enabled: Optional[bool] = None):
     """Compile the parallel supervisor-worker harness graph (root owns checkpointer)."""
     builder = StateGraph(HarnessState)
 
     builder.add_node("supervisor", supervisor_node)
     builder.add_node("compact", make_compact_node())
+    builder.add_node("approval_gate", approval_gate_node)
     builder.add_node(
         "faq_worker",
-        _make_worker_node("FAQ Policy Specialist", FAQ_WORKER_PROMPT, [search_policies], 2, _fake_faq_llm, 0.0),
+        _make_worker_node("FAQ Policy Specialist", FAQ_WORKER_PROMPT, [search_policies], 2, _fake_faq_llm, 0.0, cache_lane="faq"),
     )
     builder.add_node(
         "it_worker",
-        _make_worker_node("IT Support Specialist", IT_WORKER_PROMPT, IT_TOOLS, 2, _fake_it_llm, 0.2),
+        _make_worker_node("IT Support Specialist", IT_WORKER_PROMPT, IT_TOOLS, 2, _fake_it_llm, 0.2, cache_lane="it"),
     )
     builder.add_node(
         "ticket_worker",
-        _make_worker_node("Ticket Support Specialist", TICKET_WORKER_PROMPT, TICKET_TOOLS, 3, _fake_ticket_llm, 0.2),
+        _make_worker_node("Ticket Support Specialist", TICKET_WORKER_PROMPT, TICKET_TOOLS, 3, _fake_ticket_llm, 0.2, hitl_enabled=hitl_enabled),
     )
     builder.add_node(
         "booking_worker",
-        _make_worker_node("Booking Specialist", BOOKING_WORKER_PROMPT, BOOKING_TOOLS, 3, _fake_booking_llm, 0.2),
+        _make_worker_node("Booking Specialist", BOOKING_WORKER_PROMPT, BOOKING_TOOLS, 3, _fake_booking_llm, 0.2, hitl_enabled=hitl_enabled),
     )
     builder.add_node("unknown_tool_worker", unknown_tool_worker)
 
@@ -630,7 +813,8 @@ def build_harness_graph(checkpointer=None):
         ["faq_worker", "it_worker", "ticket_worker", "booking_worker", "unknown_tool_worker", "compact"],
     )
     for worker in ("faq_worker", "it_worker", "ticket_worker", "booking_worker", "unknown_tool_worker"):
-        builder.add_edge(worker, "supervisor")
+        builder.add_edge(worker, "approval_gate")
+    builder.add_edge("approval_gate", "supervisor")
     builder.add_edge("compact", END)
 
     return builder.compile(checkpointer=InMemorySaver() if checkpointer is None else checkpointer)
@@ -640,6 +824,40 @@ def build_harness_graph(checkpointer=None):
 # Turn runner
 # ----------------------------------------------------------------------
 
+def _collect_harness_result(
+    compiled,
+    run_config: dict,
+    executed_nodes: list[str],
+    workers_called: list[str],
+    thread_id: str,
+    trace_summary: Optional[dict] = None,
+) -> dict:
+    pending = extract_pending_interrupts(compiled, run_config)
+    values = compiled.get_state(run_config).values or {}
+    messages = values.get("messages", [])
+    answer = ""
+    if pending:
+        answer = pending[0].get("summary", "Approval required.")
+    else:
+        for msg in reversed(messages):
+            if isinstance(msg, AIMessage) and msg.content and not getattr(msg, "tool_calls", None):
+                answer = _extract_text(msg.content)
+                break
+    if answer and config.OUTPUT_GUARDRAILS_ENABLED:
+        answer = check_output_guardrail(answer).safe_text
+
+    return {
+        "answer": answer,
+        "nodes": executed_nodes,
+        "workers_called": workers_called,
+        "blocked_by": None,
+        "interrupted": bool(pending),
+        "pending_approvals": pending,
+        "context_status": get_thread_context_status(compiled, thread_id),
+        "trace": trace_summary,
+    }
+
+
 def ask_harness(
     message: str,
     app=None,
@@ -648,6 +866,7 @@ def ask_harness(
     email: Optional[str] = "employee@fpt.com",
     recursion_limit: int = 25,
     max_concurrency: Optional[int] = None,
+    on_event=None,
 ) -> dict:
     """Run one user turn against the parallel harness with input guardrails."""
     guard = check_input_guardrail(message)
@@ -657,14 +876,20 @@ def ask_harness(
             "nodes": [],
             "workers_called": [],
             "blocked_by": guard.reason,
+            "interrupted": False,
+            "pending_approvals": [],
+            "trace": None,
         }
 
     compiled = app or build_harness_graph()
-    run_config = {
+    trace, callbacks = start_trace("harness_turn", thread_id=thread_id, user_id=user_id)
+    run_config: dict = {
         "configurable": {"thread_id": thread_id},
         "recursion_limit": recursion_limit,
         "max_concurrency": max_concurrency or AGENT_MAX_CONCURRENCY,
     }
+    if callbacks:
+        run_config["callbacks"] = callbacks
     payload: dict = {"messages": [HumanMessage(content=guard.cleaned_query)]}
 
     existing_vals = {}
@@ -678,27 +903,69 @@ def ask_harness(
         if email:
             payload["email"] = email
         payload["wave_count"] = 0
+        payload["pending_writes"] = []
 
     executed_nodes: list[str] = []
     workers_called: list[str] = []
-    for chunk in compiled.stream(payload, run_config, stream_mode="updates"):
-        for node_name in chunk:
-            executed_nodes.append(node_name)
-            if node_name.endswith("_worker"):
-                workers_called.append(node_name)
+    trace_summary = None
+    try:
+        for chunk in compiled.stream(payload, run_config, stream_mode="updates"):
+            for node_name in chunk:
+                executed_nodes.append(node_name)
+                if node_name.endswith("_worker"):
+                    workers_called.append(node_name)
+            if on_event is not None:
+                for ev in extract_stream_events(chunk):
+                    try:
+                        on_event(ev)
+                    except Exception:  # noqa: BLE001 - UI streaming hook must never break graph
+                        pass
+    finally:
+        if trace is not None:
+            trace_summary = trace.flush({"mode": "harness", "nodes": executed_nodes, "workers": workers_called})
+        if config.MEMORY_ENABLED and user_id:
+            try:
+                get_memory_store().extract_and_save_from_turn(user_id, guard.cleaned_query)
+            except Exception:  # noqa: BLE001 - memory extraction must never break chat
+                pass
 
-    values = compiled.get_state(run_config).values or {}
-    messages = values.get("messages", [])
-    answer = ""
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and msg.content and not getattr(msg, "tool_calls", None):
-            answer = _extract_text(msg.content)
-            break
+    return _collect_harness_result(compiled, run_config, executed_nodes, workers_called, thread_id, trace_summary=trace_summary)
 
-    return {
-        "answer": answer,
-        "nodes": executed_nodes,
-        "workers_called": workers_called,
-        "blocked_by": None,
-        "context_status": get_thread_context_status(compiled, thread_id),
+
+def resume_harness(
+    decision,
+    app=None,
+    thread_id: str = "harness-cli",
+    recursion_limit: int = 25,
+    max_concurrency: Optional[int] = None,
+    on_event=None,
+) -> dict:
+    """Resume an interrupted parallel harness thread with a human approval decision."""
+    compiled = app or build_harness_graph()
+    trace, callbacks = start_trace("harness_resume", thread_id=thread_id)
+    run_config: dict = {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": recursion_limit,
+        "max_concurrency": max_concurrency or AGENT_MAX_CONCURRENCY,
     }
+    if callbacks:
+        run_config["callbacks"] = callbacks
+    executed_nodes: list[str] = []
+    workers_called: list[str] = []
+    trace_summary = None
+    try:
+        for chunk in compiled.stream(Command(resume=decision), run_config, stream_mode="updates"):
+            for node_name in chunk:
+                executed_nodes.append(node_name)
+                if node_name.endswith("_worker"):
+                    workers_called.append(node_name)
+            if on_event is not None:
+                for ev in extract_stream_events(chunk):
+                    try:
+                        on_event(ev)
+                    except Exception:  # noqa: BLE001 - UI streaming hook must never break graph
+                        pass
+    finally:
+        if trace is not None:
+            trace_summary = trace.flush({"mode": "harness_resume", "nodes": executed_nodes, "workers": workers_called})
+    return _collect_harness_result(compiled, run_config, executed_nodes, workers_called, thread_id, trace_summary=trace_summary)
